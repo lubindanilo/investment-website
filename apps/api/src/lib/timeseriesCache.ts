@@ -165,7 +165,8 @@ export async function set(
       servedFreq: meta?.servedFreq ?? null, annualFallback: meta?.annualFallback ?? null,
       expiresAt: new Date(entry.expiresAt), storedAt: new Date(now),
     };
-    await prisma.chartCache.upsert({ where: { key }, update: data, create: { key, ...data } });
+    // `select` minimal : sans lui Prisma renvoie `points` en entier (transfert réseau Neon).
+    await prisma.chartCache.upsert({ where: { key }, update: data, create: { key, ...data }, select: { key: true } });
   } catch { /* best-effort : L1 sert quand même cette instance */ }
 }
 

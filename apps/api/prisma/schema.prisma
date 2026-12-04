@@ -172,21 +172,6 @@ model ResilienceAnalysis {
   @@index([version, status, refreshedAt])
 }
 
-model ResilienceAnalysisHistory {
-  id              String   @id @default(cuid())
-  ticker          String
-  version         String
-  asOf            DateTime
-  analysis        Json
-  researchDossier String?
-  researchHash    String?
-  diff            Json?
-  createdAt       DateTime @default(now())
-
-  @@unique([ticker, version, asOf])
-  @@index([ticker, version, asOf])
-}
-
 /// Score Resilience 5 etoiles (nouveau modele, remplace ResilienceAnalysis A-E/0-100).
 /// Ecrit par le backfill de nuit (services/resilienceStars*), lu par l'UI.
 /// Chaque critere vaut 0/0,5/1 ; total 0..5. `criteria` = { <axe>: { star, justification } }.

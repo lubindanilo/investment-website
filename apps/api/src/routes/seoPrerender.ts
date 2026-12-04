@@ -1007,8 +1007,17 @@ seoPrerenderRouter.get('/analyse/:ticker', async (req: Request, res: Response) =
     const t = await getTickerRow(ticker);
 
     if (!t || t.status !== 'scored') {
-      // Pas encore scoré (ou ticker inconnu) → vrai 404 indexable
-      res.status(404).set('Content-Type', 'text/html; charset=utf-8').send(render404(ticker));
+      // Hors du périmètre SEO (les `SEO_TOP_N` plus grosses capitalisations, cf.
+      // seoTickerSnapshot.ts), pas encore noté ou inconnu → 404, que les moteurs finissent par
+      // désindexer. Mis en cache CDN une semaine : un robot qui repasse sur cette URL ne relance
+      // pas la lambda (ni, à froid, le chargement de l'instantané depuis Neon). Les visiteurs
+      // humains ne passent jamais ici : ils reçoivent la SPA, qui affiche la fiche complète.
+      res
+        .status(404)
+        .set('Content-Type', 'text/html; charset=utf-8')
+        .set('X-Robots-Tag', 'noindex')
+        .set('Cache-Control', publicCacheControl(7 * 24 * 3600, 3600))
+        .send(render404(ticker));
       return;
     }
 

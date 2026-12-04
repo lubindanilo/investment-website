@@ -52,6 +52,25 @@ afterEach(() => {
   delete process.env.SEO_SNAPSHOT_TTL_MS;
 });
 
+describe('périmètre SEO', () => {
+  afterEach(() => { delete process.env.SEO_TOP_N; });
+
+  it('ne charge que les 500 plus grosses capitalisations notées', async () => {
+    // Le volume lu décide du transfert réseau Neon : ~6 Mo pour tout l'univers contre ~100 ko.
+    await getTickerRow('AAA');
+    const args = findMany.mock.calls[0]?.[0];
+    expect(args.take).toBe(500);
+    expect(args.where).toEqual({ status: 'scored', marketCapUsd: { not: null } });
+    expect(args.orderBy).toEqual([{ marketCapUsd: 'desc' }, { ticker: 'asc' }]);
+  });
+
+  it('suit SEO_TOP_N sans redéploiement', async () => {
+    process.env.SEO_TOP_N = '50';
+    await getTickerRow('AAA');
+    expect(findMany.mock.calls[0]?.[0].take).toBe(50);
+  });
+});
+
 describe('nombre de réveils de la base', () => {
   it('sert une rafale de crawl entière avec UNE seule lecture', async () => {
     // Le cas mesuré dans les logs : ~50 fiches balayées en 6 min par la même instance.

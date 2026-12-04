@@ -17,11 +17,14 @@
  *      redeviennent honnêtes au lieu d'être multipliés par le nombre d'instances Vercel, ce qui
  *      était la cause du throttle Yahoo (cf. PR #147, réussite ~80 % hors Vercel).
  *
- * Le coût Neon n'est pas le nombre de requêtes mais le TEMPS D'ÉVEIL de la base : le run est donc
- * borné par un budget en CU-heures (cf. neonBudget), vérifié en cours de route.
+ * Le run est borné par deux budgets Neon (cf. neonBudget) : le temps d'éveil en CU-heures, et
+ * surtout le TRANSFERT RÉSEAU (5 Go/mois sur Free), le quota qui a réellement coupé la base en
+ * octobre et en novembre 2026.
  */
+import { Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
 import { scoreOne } from './screener.js';
+import { SNAPSHOT_LOGIC_VERSION } from './quantCache.js';
 
 /** Issue d'un scoring, dérivée de la source pour ne pas dupliquer l'union de types. */
 type ScoreOutcome = Awaited<ReturnType<typeof scoreOne>>;
@@ -81,7 +84,54 @@ function earningsDueWhere(today: string, cooldownBefore: Date) {
   };
 }
 
-export type StopReason = 'queue-empty' | 'time' | 'max-tickers' | 'neon-budget';
+/**
+ * File « analyse calculée avec une logique périmée » (04/12/2026).
+ *
+ * POURQUOI. `getServableSnapshot` refuse tout snapshot dont `logicVersion` est sous
+ * SNAPSHOT_LOGIC_VERSION : ouvrir la fiche relance alors le calcul complet, 13 à 30 s (mesuré le
+ * 04/12 : NESN.SW 30,5 s, ASML 20,7 s, AIR.PA 13 s). Trois relèvements de version le 21/11 avaient
+ * laissé 26 139 snapshots sur ~30 000 dans cet état, et aucune file du drain ne les visait : les
+ * résultats tombés ne couvrent que les titres qui publient, et les `pending` étaient vides. Les plus
+ * grosses capitalisations passent en premier, ce sont elles qu'on ouvre.
+ *
+ * Même cooldown que les résultats tombés, sur `lastAttemptAt` : un titre dont le recalcul échoue
+ * garde sa vieille version et ne doit pas être repris chaque nuit.
+ *
+ * La version est lue DANS le JSON, donc la requête parcourt la table des snapshots : elle n'est
+ * lancée qu'une fois par run (cf. drainPending), pas à chaque lot. Elle ne renvoie que des tickers,
+ * donc presque rien en transfert.
+ */
+function logicLaggingWhere(region: string | undefined, cooldownBefore: Date): Prisma.Sql {
+  return Prisma.sql`
+    st.status = 'scored'
+    AND COALESCE((q.snapshot->>'logicVersion')::int, 0) < ${SNAPSHOT_LOGIC_VERSION}
+    AND (st."lastAttemptAt" IS NULL OR st."lastAttemptAt" < ${cooldownBefore})
+    ${region ? Prisma.sql`AND st.region = ${region}` : Prisma.empty}`;
+}
+
+export async function listLogicLagging(region: string | undefined, limit: number): Promise<string[]> {
+  const cooldown = new Date(Date.now() - EARNINGS_RESCORE_COOLDOWN_MS);
+  const rows = await prisma.$queryRaw<{ ticker: string }[]>`
+    SELECT st.ticker
+    FROM "ScreenerTicker" st
+    LEFT JOIN "TickerQuantSnapshot" q ON q.ticker = st.ticker
+    WHERE ${logicLaggingWhere(region, cooldown)}
+    ORDER BY st."marketCapUsd" DESC NULLS LAST, st.ticker
+    LIMIT ${limit}`;
+  return rows.map(r => r.ticker);
+}
+
+async function countLogicLagging(region: string | undefined): Promise<number> {
+  const cooldown = new Date(Date.now() - EARNINGS_RESCORE_COOLDOWN_MS);
+  const [row] = await prisma.$queryRaw<{ n: bigint }[]>`
+    SELECT COUNT(*) AS n
+    FROM "ScreenerTicker" st
+    LEFT JOIN "TickerQuantSnapshot" q ON q.ticker = st.ticker
+    WHERE ${logicLaggingWhere(region, cooldown)}`;
+  return Number(row?.n ?? 0);
+}
+
+export type StopReason = 'queue-empty' | 'time' | 'max-tickers' | 'neon-budget' | 'neon-transfer';
 
 export interface DrainOptions {
   /** US | EU | INTL, ou undefined = univers entier (ordre naturel : priorité région puis ancienneté). */
@@ -111,6 +161,10 @@ export interface DrainOptions {
   allowanceCuH?: number;
   /** Lit la consommation compute cumulée du mois (CU-h). Injecté pour rester testable sans réseau. */
   readUsage?: () => Promise<number>;
+  /** Budget de transfert réseau de ce run, en octets. Ignoré sans `readTransfer`. */
+  allowanceTransferBytes?: number;
+  /** Lit le transfert réseau cumulé du mois (octets). */
+  readTransfer?: () => Promise<number>;
   pollMs?: number;
   log?: (line: string) => void;
   /** Horloge injectable (tests). */
@@ -128,6 +182,10 @@ export interface DrainResult {
   stopReason: StopReason;
   /** CU-heures consommées par le run (delta mesuré), null si non mesurable. */
   cuHoursSpent: number | null;
+  /** Octets transférés pendant le run (delta mesuré, tous usages confondus), null si non mesurable. */
+  transferBytesSpent: number | null;
+  /** Titres notés dont l'analyse reste calculée avec une logique périmée (hors cooldown), -1 si illisible. */
+  laggingLeft: number;
   /** Titres encore `pending` après le run (même filtre région). */
   pendingLeft: number;
   /** Titres à résultats échus restant à re-noter après le run (hors cooldown, même filtre région). */
@@ -166,6 +224,8 @@ export async function pickDue(
   region: string | undefined,
   exclude: string[],
   pendingShare: number = DEFAULT_PENDING_SHARE,
+  /** File « logique périmée » déjà triée (cf. listLogicLagging), servie après les résultats tombés. */
+  lagging: string[] = [],
 ): Promise<string[]> {
   const today = new Date().toISOString().slice(0, 10);
   const common = {
@@ -238,6 +298,21 @@ export async function pickDue(
 
   const picked = [...earnings, ...errors].map(r => r.ticker);
 
+  // 2 bis. Analyses à logique périmée : le reste de la part rafraîchissement. Elles viennent APRÈS
+  //        les résultats tombés (une note fausse au vu des derniers comptes est pire qu'une note
+  //        calculée avec l'avant-dernière formule) mais AVANT l'élargissement de couverture.
+  const takeLagging = (n: number): void => {
+    if (n <= 0) return;
+    const skip = new Set([...exclude, ...picked]);
+    for (const t of lagging) {
+      if (n <= 0) break;
+      if (skip.has(t)) continue;
+      picked.push(t);
+      n--;
+    }
+  };
+  takeLagging(refreshQuota - picked.length);
+
   // 3. Élargissement de couverture, ordre historique : la réserve, plus ce que le rafraîchissement
   //    n'a pas rempli de sa propre part.
   if (picked.length < limit) {
@@ -264,6 +339,7 @@ export async function pickDue(
       select: { ticker: true },
     });
     picked.push(...topUp.map(r => r.ticker));
+    takeLagging(limit - picked.length);
   }
   return picked;
 }
@@ -285,6 +361,13 @@ export async function drainPending(opts: DrainOptions): Promise<DrainResult> {
   // Mesure du coût : on borne le run à sa part de CU-heures, relue périodiquement. La conso Neon
   // est mise à jour côté control plane avec quelques minutes de retard, ce qui est sans effet ici
   // (on compare un cumul de début de run à un cumul courant sur un run qui dure des heures).
+  // File « logique périmée » chargée UNE fois : sa requête parcourt la table des snapshots.
+  const lagging = await listLogicLagging(opts.region, opts.maxTickers).catch((e: Error) => {
+    log(`[drain] file logique périmée illisible (${e.message}) — run sans elle.`);
+    return [] as string[];
+  });
+  if (lagging.length) log(`[drain] ${lagging.length} analyses à logique périmée en file (v<${SNAPSHOT_LOGIC_VERSION}, plus grosses capis d'abord)`);
+
   const trackBudget = opts.readUsage != null && opts.allowanceCuH != null && opts.allowanceCuH > 0;
   const usageStart = trackBudget ? await opts.readUsage!().catch(() => null) : null;
   let lastPoll = start;
@@ -301,6 +384,23 @@ export async function drainPending(opts: DrainOptions): Promise<DrainResult> {
     return cuHoursSpent >= opts.allowanceCuH!;
   };
 
+  // Même mesure pour le transfert réseau, le quota qui coupe vraiment la base. C'est un filet : le
+  // plafond de titres calculé par le script (budget ÷ coût par titre) est la borne principale, car
+  // le compteur de Neon n'est pas mis à jour en temps réel.
+  const trackTransfer = opts.readTransfer != null && (opts.allowanceTransferBytes ?? 0) > 0;
+  const transferStart = trackTransfer ? await opts.readTransfer!().catch(() => null) : null;
+  let transferBytesSpent: number | null = null;
+  const overTransfer = async (): Promise<boolean> => {
+    if (!trackTransfer || transferStart == null) return false;
+    const cur = await opts.readTransfer!().catch((e: Error) => {
+      log(`[drain] transfert Neon illisible (${e.message}) — on continue sur le plafond de titres.`);
+      return null;
+    });
+    if (cur == null) return false;
+    transferBytesSpent = Math.max(0, cur - transferStart);
+    return transferBytesSpent >= opts.allowanceTransferBytes!;
+  };
+
   for (;;) {
     if (now() >= deadline) { stopReason = 'time'; break; }
     if (attempted.size >= opts.maxTickers) { stopReason = 'max-tickers'; break; }
@@ -310,6 +410,7 @@ export async function drainPending(opts: DrainOptions): Promise<DrainResult> {
       opts.region,
       [...attempted].slice(-EXCLUDE_WINDOW),
       opts.pendingShare ?? DEFAULT_PENDING_SHARE,
+      lagging.filter(t => !attempted.has(t)),
     );
     if (!batch.length) { stopReason = 'queue-empty'; break; }
     batches++;
@@ -341,11 +442,13 @@ export async function drainPending(opts: DrainOptions): Promise<DrainResult> {
     if (now() - lastPoll >= pollMs) {
       lastPoll = now();
       if (await overBudget()) { stopReason = 'neon-budget'; break; }
+      if (await overTransfer()) { stopReason = 'neon-transfer'; break; }
     }
   }
 
   // Mesure finale (même quand l'arrêt vient de la durée) pour alimenter le calibrage de la nuit suivante.
   if (trackBudget && usageStart != null) await overBudget();
+  if (trackTransfer && transferStart != null) await overTransfer();
 
   const regionWhere = opts.region ? { region: opts.region } : {};
   const pendingLeft = await prisma.screenerTicker.count({
@@ -360,10 +463,11 @@ export async function drainPending(opts: DrainOptions): Promise<DrainResult> {
       ),
     },
   }).catch(() => -1);
+  const laggingLeft = await countLogicLagging(opts.region).catch(() => -1);
 
   return {
     attempted: attempted.size, scored, nodata, error, timeout, batches,
-    elapsedMs: now() - start, stopReason, cuHoursSpent, pendingLeft, earningsLeft,
+    elapsedMs: now() - start, stopReason, cuHoursSpent, transferBytesSpent, pendingLeft, earningsLeft, laggingLeft,
   };
 }
 

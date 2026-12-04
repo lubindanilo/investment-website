@@ -14,7 +14,7 @@
  * Sans NEON_API_KEY le run n'est pas bloqué mais plafonné à BLIND_MAX_MINUTES : draîner à l'aveugle
  * est exactement ce qui a suspendu la base le 20/07/2026.
  */
-import { fetchNeonUsage, resolveNeonProjectId, computeDrainBudget, budgetToMinutes } from '../src/services/neonBudget.js';
+import { fetchNeonUsage, resolveNeonProjectId, computeDrainBudget, budgetToMinutes, computeTransferBudget, transferToTickers } from '../src/services/neonBudget.js';
 import { drainPending, requeueAbandoned } from '../src/services/screenerDrain.js';
 import { prisma } from '../src/db/client.js';
 
@@ -48,10 +48,19 @@ async function main(): Promise<void> {
   const monthlyCuH = num(process.env.NEON_MONTHLY_CU_H, 100);
   const targetShare = num(process.env.NEON_TARGET_SHARE, 0.8);
   const drainShare = num(process.env.NEON_DRAIN_SHARE, 0.5);
+  // Transfert réseau (04/12/2026) : le quota qui coupe vraiment la base. Le coût par titre est une
+  // ESTIMATION (60-90 ko mesurés avant le retrait de l'écho des écritures) ; la fin de run affiche
+  // le coût mesuré, à reporter dans la variable de repo DRAIN_BYTES_PER_TICKER.
+  const monthlyTransferBytes = num(process.env.NEON_MONTHLY_TRANSFER_GB, 5) * 1e9;
+  const transferShare = num(process.env.NEON_DRAIN_TRANSFER_SHARE, drainShare);
+  const bytesPerTicker = num(process.env.DRAIN_BYTES_PER_TICKER, 60_000);
 
   let minutes = askedMinutes;
+  let tickerCap = maxTickers;
   let allowanceCuH: number | undefined;
   let readUsage: (() => Promise<number>) | undefined;
+  let allowanceTransferBytes: number | undefined;
+  let readTransfer: (() => Promise<number>) | undefined;
 
   if (!apiKey) {
     minutes = Math.min(askedMinutes, BLIND_MAX_MINUTES);
@@ -89,6 +98,28 @@ async function main(): Promise<void> {
     }
     allowanceCuH = budget.allowanceCuH;
     readUsage = async () => (await fetchNeonUsage({ apiKey, projectId })).cuHours;
+
+    const tb = computeTransferBudget({
+      usedBytes: usage.transferBytes,
+      periodEnd: usage.periodEnd,
+      now: new Date(),
+      monthlyBytes: monthlyTransferBytes, targetShare, drainShare: transferShare,
+    });
+    const mb = (b: number) => `${(b / 1e6).toFixed(0)} Mo`;
+    console.log(`  transfert     : ${mb(usage.transferBytes)} sortis sur ${mb(tb.ceilingBytes)} visés → solde ${mb(tb.remainingBytes)} sur ${tb.daysLeft} j`);
+    if (tb.exhausted) {
+      console.warn(`⚠️  Plafond de transfert ${mb(tb.ceilingBytes)} déjà atteint : run sauté pour ne pas faire couper la base.`);
+      return;
+    }
+    const transferTickers = transferToTickers(tb.allowanceBytes, bytesPerTicker);
+    tickerCap = Math.min(maxTickers, transferTickers);
+    console.log(`  part transfert: ${mb(tb.allowanceBytes)} (${(transferShare * 100).toFixed(0)} % de ${mb(tb.dailyBytes)}/j) ÷ ${(bytesPerTicker / 1000).toFixed(0)} ko/titre → ${transferTickers} titres, ${tickerCap} retenus`);
+    if (tickerCap < 1) {
+      console.warn('⚠️  Budget de transfert trop faible pour un seul titre : run sauté.');
+      return;
+    }
+    allowanceTransferBytes = tb.allowanceBytes;
+    readTransfer = async () => (await fetchNeonUsage({ apiKey, projectId })).transferBytes;
   }
 
   if (process.env.DRAIN_REQUEUE_ABANDONED === '1') {
@@ -96,10 +127,10 @@ async function main(): Promise<void> {
     console.log(`Remise en file des titres abandonnés (attempts ≥ 5, sans note) : ${requeued}`);
   }
 
-  console.log(`Drain : région=${region ?? 'toutes'} durée=${minutes} min concurrence=${concurrency} plafond/titre=${perTickerMs / 1000} s lot=${batchSize} max=${maxTickers} titres réserve pending=${Math.round(pendingShare * 100)} %`);
+  console.log(`Drain : région=${region ?? 'toutes'} durée=${minutes} min concurrence=${concurrency} plafond/titre=${perTickerMs / 1000} s lot=${batchSize} max=${tickerCap} titres réserve pending=${Math.round(pendingShare * 100)} %`);
   const r = await drainPending({
-    region, maxMinutes: minutes, maxTickers, concurrency, batchSize, perTickerMs, pendingShare,
-    allowanceCuH, readUsage,
+    region, maxMinutes: minutes, maxTickers: tickerCap, concurrency, batchSize, perTickerMs, pendingShare,
+    allowanceCuH, readUsage, allowanceTransferBytes, readTransfer,
     log: line => console.log(line),
   });
 
@@ -112,6 +143,13 @@ async function main(): Promise<void> {
   if (r.scored > 0 && mins > 0) console.log(`  débit : ${(r.scored / mins).toFixed(1)} titres notés/min`);
   if (r.cuHoursSpent != null) {
     console.log(`  coût Neon mesuré : ${r.cuHoursSpent.toFixed(3)} CU-h${r.scored ? ` (${(r.cuHoursSpent / r.scored * 1000).toFixed(2)} mCU-h par titre noté)` : ''}`);
+  }
+  // Le compteur de transfert de Neon est en retard de quelques minutes et inclut le trafic du site
+  // pendant le run : c'est un ordre de grandeur, à lisser sur plusieurs nuits avant de régler
+  // DRAIN_BYTES_PER_TICKER.
+  if (r.transferBytesSpent != null) {
+    const perTicker = r.attempted ? r.transferBytesSpent / r.attempted : 0;
+    console.log(`  transfert mesuré : ${(r.transferBytesSpent / 1e6).toFixed(1)} Mo${r.attempted ? ` (${(perTicker / 1000).toFixed(0)} ko par titre tenté, estimation utilisée ${(bytesPerTicker / 1000).toFixed(0)} ko)` : ''}`);
   }
   // Projection exprimée à partir du DÉBIT, pas du volume du run : `pendingLeft / scored` donnerait
   // « 593 nuits » après un canari de 10 min et « 51 nuits » après une vraie nuit, pour le même débit.
@@ -128,6 +166,7 @@ async function main(): Promise<void> {
   // séparément est le seul moyen de voir si le drain tient la fraîcheur ou s'il ne fait que grossir
   // la couverture (c'est l'arbitrage réel sur Neon Free : les deux files partagent un seul budget).
   if (r.earningsLeft >= 0) console.log(`  reste à rafraîchir après résultats : ${r.earningsLeft}`);
+  if (r.laggingLeft >= 0) console.log(`  reste d'analyses à logique périmée : ${r.laggingLeft}`);
 
   // Garde anti-stall HONNÊTE : un timeout ou une erreur n'est pas du travail fait.
   if (r.attempted >= RATIO_MIN_SAMPLE && ratio < minSuccessRatio) {

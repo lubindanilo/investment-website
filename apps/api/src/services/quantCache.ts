@@ -338,6 +338,8 @@ export async function writeCachedSnapshot(ticker: string, snapshotIn: CachedQuan
     where: { ticker },
     update: { snapshot: snapshot as unknown as object, refreshedAt: new Date() },
     create: { ticker, snapshot: snapshot as unknown as object, refreshedAt: new Date() },
+    // Sans `select`, Prisma relit le JSON qu'on vient d'écrire (~10-60 ko) : du transfert Neon pur.
+    select: { ticker: true },
   });
   return snapshot;
 }

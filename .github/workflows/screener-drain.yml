@@ -15,6 +15,11 @@ name: Screener drain (pending)
 # compute mesuree, et s'arrete des que sa part est consommee. Sans NEON_API_KEY il se plafonne a
 # 60 min (drainer a l'aveugle est ce qui a suspendu la base le 20/07/2026).
 #
+# Depuis le 04/12/2026, un second garde-fou borne le NOMBRE DE TITRES par le solde de TRANSFERT
+# RESEAU (5 Go/mois sur Free). C'est ce quota, pas les CU-h, qui a coupe la base en octobre et en
+# novembre (coupures a 51 et 58 CU-h sur 100). Le drain sert aussi, apres les resultats tombes, les
+# analyses calculees avec une logique perimee (SNAPSHOT_LOGIC_VERSION), plus grosses capis d'abord.
+#
 # Secrets requis : DATABASE_URL, NEON_API_KEY, FINNHUB_API_KEY.
 # Variable optionnelle : NEON_PROJECT_ID (inutile si la cle ne voit qu'un projet).
 
@@ -82,6 +87,12 @@ jobs:
       NEON_MONTHLY_CU_H: ${{ vars.NEON_MONTHLY_CU_H || '100' }}
       NEON_TARGET_SHARE: ${{ vars.NEON_TARGET_SHARE || '0.8' }}
       NEON_DRAIN_SHARE: ${{ vars.NEON_DRAIN_SHARE || '0.5' }}
+      # Transfert reseau (le quota qui coupe vraiment la base sur Free, 5 Go/mois). Le drain plafonne
+      # son nombre de titres a sa part du solde quotidien divisee par le cout estime d'un titre ;
+      # reporter dans DRAIN_BYTES_PER_TICKER le cout mesure affiche en fin de run.
+      NEON_MONTHLY_TRANSFER_GB: ${{ vars.NEON_MONTHLY_TRANSFER_GB || '5' }}
+      NEON_DRAIN_TRANSFER_SHARE: ${{ vars.NEON_DRAIN_TRANSFER_SHARE }}
+      DRAIN_BYTES_PER_TICKER: ${{ vars.DRAIN_BYTES_PER_TICKER }}
       # Duree demandee des runs planifies : variable de repo DRAIN_MINUTES, defaut 120. Le solde
       # Neon peut toujours la reduire, jamais l'augmenter. Mesure du 04/08 : 0,25 CU moyen et une
       # part de 1,296 CU-h financent ~309 min, donc il y a de la marge au-dessus de 120 si on veut

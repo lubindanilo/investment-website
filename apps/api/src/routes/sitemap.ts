@@ -33,6 +33,7 @@ import { CDN_TTL, publicCacheControl } from '../lib/publicCache.js';
 // TODO : à terme, transformer @lubin/shared en vrai package compilé (tsc → dist/) et virer
 // cette duplication.
 import { listArticles } from '../data/articles.js';
+import { getSnapshot } from '../services/seoTickerSnapshot.js';
 import { slugifySector, COMPARE_PAIRS, comparePairSlug } from './seoPrerender.js';
 
 export const sitemapRouter: Router = Router();
@@ -221,9 +222,17 @@ function tickerWhere() {
   };
 }
 
+/** `tickerWhere()` restreint au périmètre SEO (les plus grosses capitalisations notées, cf.
+ *  seoTickerSnapshot.ts) : une fiche hors périmètre répond 404 aux robots, elle n'a donc rien à
+ *  faire dans le sitemap. La liste vient de l'instantané déjà en mémoire, sans requête de plus. */
+async function seoTickerWhere() {
+  const { rows } = await getSnapshot();
+  return { AND: [tickerWhere(), { ticker: { in: rows.map((r) => r.ticker) } }] };
+}
+
 /** Nombre de tranches de fiches ticker (au moins 1, pour que l'index ne soit jamais vide). */
 async function countTickerChunks(): Promise<number> {
-  const total = Math.min(await prisma.screenerTicker.count({ where: tickerWhere() }), MAX_TICKERS);
+  const total = Math.min(await prisma.screenerTicker.count({ where: await seoTickerWhere() }), MAX_TICKERS);
   return Math.max(1, Math.ceil(total / TICKERS_PER_SITEMAP));
 }
 
@@ -266,15 +275,13 @@ function buildArticlesSitemap(): string {
 /** Sitemap des hubs : un hub par secteur + les pages de comparaison curées. */
 async function buildHubsSitemap(): Promise<string> {
   const lastmod = new Date().toISOString().slice(0, 10);
-  const sectorRows = await prisma.screenerTicker.findMany({
-    where: { status: 'scored', sector: { not: null } },
-    distinct: ['sector'],
-    select: { sector: true },
-  });
+  // Secteurs du périmètre SEO seulement : un hub se construit à partir de l'instantané, un
+  // secteur sans grosse capitalisation y serait vide.
+  const { sectors } = await getSnapshot();
   const sectorSlugs = Array.from(
     new Set(
-      sectorRows
-        .map((r) => (r.sector ? slugifySector(r.sector) : ''))
+      sectors
+        .map((sector) => slugifySector(sector))
         .filter((s) => s.length > 0),
     ),
   );
@@ -298,7 +305,7 @@ async function buildTickersSitemap(chunk: number): Promise<string> {
   const take = Math.max(0, Math.min(TICKERS_PER_SITEMAP, MAX_TICKERS - skip));
   if (take === 0) return wrapUrlset([]);
   const tickers = await prisma.screenerTicker.findMany({
-    where: tickerWhere(),
+    where: await seoTickerWhere(),
     // ⚠️ Tri STABLE obligatoire : sans le tie-break sur `ticker`, deux fiches de même
     // scoreRatio peuvent permuter entre deux requêtes et une URL se retrouverait dans
     // deux tranches à la fois (ou dans aucune) selon la pagination.

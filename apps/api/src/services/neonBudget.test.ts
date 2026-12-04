@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseNeonUsage, computeDrainBudget, budgetToMinutes, calendarPeriod, resolveNeonProjectId, NEON_MIN_CU, type NeonGetter } from './neonBudget.js';
+import { parseNeonUsage, computeDrainBudget, computeTransferBudget, transferToTickers, budgetToMinutes, calendarPeriod, resolveNeonProjectId, NEON_MIN_CU, type NeonGetter } from './neonBudget.js';
 
 const NOW = new Date('2026-08-04T01:00:00Z');
 
@@ -36,6 +36,12 @@ describe('parseNeonUsage', () => {
     const u = parseNeonUsage({ id: 'p' }, NOW);
     expect(u.cuHours).toBe(0);
     expect(u.activeHours).toBe(0);
+    expect(u.transferBytes).toBe(0);
+  });
+
+  it('lit le transfert réseau, le quota qui coupe vraiment la base', () => {
+    const u = parseNeonUsage({ id: 'p', data_transfer_bytes: 1_387_000_000 }, NOW);
+    expect(u.transferBytes).toBe(1_387_000_000);
   });
 });
 
@@ -142,6 +148,38 @@ describe('computeDrainBudget', () => {
     const b = computeDrainBudget({ ...base, usedCuH: 0, periodEnd: new Date('2026-08-01T00:00:00Z') });
     expect(b.daysLeft).toBe(1);
     expect(b.allowanceCuH).toBeCloseTo(40, 6);
+  });
+});
+
+describe('computeTransferBudget', () => {
+  const base = {
+    usedBytes: 1e9, periodEnd: new Date('2026-12-31T00:00:00Z'), now: new Date('2026-12-21T00:00:00Z'),
+    monthlyBytes: 5e9, targetShare: 0.8, drainShare: 0.5,
+  };
+
+  it('lisse le solde de transfert sur les jours restants puis n en prend que la part du drain', () => {
+    const b = computeTransferBudget(base);
+    expect(b.ceilingBytes).toBe(4e9);
+    expect(b.remainingBytes).toBe(3e9);
+    expect(b.daysLeft).toBe(10);
+    expect(b.allowanceBytes).toBe(1.5e8);
+    expect(b.exhausted).toBe(false);
+  });
+
+  it('plafond de transfert atteint → exhausted, run sauté', () => {
+    const b = computeTransferBudget({ ...base, usedBytes: 4.2e9 });
+    expect(b.exhausted).toBe(true);
+    expect(b.allowanceBytes).toBe(0);
+  });
+});
+
+describe('transferToTickers', () => {
+  it('convertit un budget en nombre de titres', () => {
+    expect(transferToTickers(150e6, 60_000)).toBe(2500);
+  });
+  it('coût par titre nul ou invalide → aucun titre plutôt qu une infinité', () => {
+    expect(transferToTickers(150e6, 0)).toBe(0);
+    expect(transferToTickers(150e6, Number.NaN)).toBe(0);
   });
 });
 

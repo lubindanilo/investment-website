@@ -285,3 +285,19 @@ describe('pickDue — file des résultats tombés', () => {
     expect(await pickDue(10, undefined, ['A'])).toEqual(['B']);
   });
 });
+
+describe('pickDue — analyses à logique périmée (04/12/2026)', () => {
+  it('passent après les résultats tombés, dans la part rafraîchissement', async () => {
+    // Sans cette file, 26 139 snapshots sous SNAPSHOT_LOGIC_VERSION n'étaient visés par rien et
+    // chaque ouverture de fiche relançait le calcul complet (13 à 30 s).
+    rows = [row({ ticker: 'EARN', lastAttemptAt: new Date(NOW - 10 * DAY) })];
+
+    expect(await pickDue(4, undefined, [], 0.5, ['NESN.SW', 'ASML'])).toEqual(['EARN', 'NESN.SW', 'ASML']);
+  });
+
+  it('ne repioche ni un titre exclu ni un titre déjà pris par les résultats tombés', async () => {
+    rows = [row({ ticker: 'DUP', lastAttemptAt: new Date(NOW - 10 * DAY) })];
+
+    expect(await pickDue(4, undefined, ['GONE'], 0.5, ['DUP', 'GONE', 'KEEP'])).toEqual(['DUP', 'KEEP']);
+  });
+});

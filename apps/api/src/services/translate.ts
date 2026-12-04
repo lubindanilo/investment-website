@@ -79,7 +79,7 @@ export async function getLocalizedBusinessDescription(
   if (lang === 'fr') patch.fr = value;
   if (lang === 'es') patch.es = value;
   await prisma.businessDescription
-    .upsert({ where: { ticker }, update: patch, create: { ticker, ...patch } })
+    .upsert({ where: { ticker }, update: patch, create: { ticker, ...patch }, select: { ticker: true } })
     .catch(() => { /* table absente en local ou écriture concurrente : sans gravité */ });
 
   return value;

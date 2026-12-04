@@ -138,6 +138,15 @@ export function mergeWithRecentRevisions(
 
 const byDate = (a: TimeseriesPoint, b: TimeseriesPoint) => a.date.localeCompare(b.date);
 
+/** Deux séries identiques point à point (mêmes dates, mêmes valeurs, même ordre). */
+export function sameSeries(a: TimeseriesPoint[], b: TimeseriesPoint[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.date !== b[i]!.date || a[i]!.value !== b[i]!.value) return false;
+  }
+  return true;
+}
+
 /** Supprime les points à date EXACTEMENT identique (garde le 1er rencontré). */
 export function dedupeByDate(points: TimeseriesPoint[]): TimeseriesPoint[] {
   const seen = new Set<string>();
@@ -187,11 +196,25 @@ export async function appendMergePersist(
   if (merged.length === 0 && !opts.persistEmpty) return [];
 
   try {
-    await prisma.fundamentalsSeries.upsert({
-      where: { ticker_metric: { ticker: ticker.toUpperCase(), metric } },
-      create: { ticker: ticker.toUpperCase(), metric, points: merged as unknown as object, source, freq, lastEnd, expiresAt },
-      update: { points: merged as unknown as object, source, freq, lastEnd, expiresAt, builtAt: new Date(nowMs) },
-    });
+    const where = { ticker_metric: { ticker: ticker.toUpperCase(), metric } };
+    // Série inchangée (le cas de loin le plus courant à chaque re-notation) : on ne réécrit QUE
+    // l'échéance. Réécrire `points` créait une nouvelle version du JSON à chaque passage, d'où une
+    // table à 606 Mo dont une part notable de lignes mortes sur un quota de stockage de 1 Go.
+    if (stored && stored.source === source && stored.freq === freq && sameSeries(existing, merged)) {
+      await prisma.fundamentalsSeries.updateMany({
+        where: where.ticker_metric,
+        data: { lastEnd, expiresAt, builtAt: new Date(nowMs) },
+      });
+    } else {
+      // `select` minimal : sans lui Prisma renvoie la ligne entière, `points` compris, et ce retour
+      // compte dans le transfert réseau Neon (5 Go/mois sur le plan Free).
+      await prisma.fundamentalsSeries.upsert({
+        where,
+        create: { ticker: ticker.toUpperCase(), metric, points: merged as unknown as object, source, freq, lastEnd, expiresAt },
+        update: { points: merged as unknown as object, source, freq, lastEnd, expiresAt, builtAt: new Date(nowMs) },
+        select: { ticker: true },
+      });
+    }
   } catch {
     // Best-effort : si l'écriture échoue, on renvoie quand même la série mergée en mémoire.
   }

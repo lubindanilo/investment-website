@@ -25,6 +25,13 @@
  * mémoire, un rafraîchissement en échec ne casse rien — on continue de servir le précédent. Pendant
  * la suspension Neon du 21/08 au 01/09, les fiches renvoyaient 503 à tous les crawlers.
  *
+ * PÉRIMÈTRE RÉDUIT AUX GROSSES CAPITALISATIONS (04/12/2026). Le site n'a plus vocation à se
+ * classer sur toute la longue traîne : seules les `SEO_TOP_N` (500 par défaut) plus grosses
+ * capitalisations notées gardent une fiche pré-rendue, un hub et une entrée de sitemap. Les autres
+ * fiches répondent 404 aux robots. Raison : le quota de transfert réseau de Neon Free (5 Go/mois)
+ * était épuisé vers le 20 de chaque mois, et ce module relisait ~6 Mo (28 700 lignes) à chaque
+ * démarrage à froid d'une lambda servant un robot. À 500 lignes, le chargement pèse ~100 ko.
+ *
  * ⚠️ RÉSERVÉ AU CHEMIN BOT. Les routes humaines (`/api/analyze`, `/api/screener/*`) gardent leurs
  * requêtes : elles servent de l'intraday ou des données par utilisateur, que cet instantané ne
  * porte pas. Ne jamais y brancher une réponse qui dépend de l'utilisateur.
@@ -79,9 +86,20 @@ let current: SeoSnapshot | null = null;
  */
 let inFlight: Promise<SeoSnapshot> | null = null;
 
+/** Taille du périmètre SEO : les N plus grosses capitalisations notées. Réglable sans déploiement. */
+const DEFAULT_TOP_N = 500;
+
+export const seoTopN = (): number => {
+  const raw = Number(process.env.SEO_TOP_N);
+  return Number.isInteger(raw) && raw > 0 ? raw : DEFAULT_TOP_N;
+};
+
 async function fetchSnapshot(): Promise<SeoSnapshot> {
   const rows = await prisma.screenerTicker.findMany({
-    where: { status: 'scored' },
+    where: { status: 'scored', marketCapUsd: { not: null } },
+    // Capi en USD (comparable entre places), départage par ticker pour un périmètre stable.
+    orderBy: [{ marketCapUsd: 'desc' }, { ticker: 'asc' }],
+    take: seoTopN(),
     select: {
       ticker: true, name: true, sector: true, scoreChiffres: true, scoreChiffresMax: true,
       pfcfTTM: true, currency: true, price: true, opportunity: true, region: true,

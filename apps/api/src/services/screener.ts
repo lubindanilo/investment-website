@@ -21,7 +21,7 @@ import type {
   ScreenerSortCol,
   ScreenerSortDir,
 } from '@lubin/shared';
-import type { Prisma } from '@prisma/client';
+import { Prisma as PrismaSql, type Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
 import { getStockSymbols } from './finnhub.js';
 import { getPublishedResilienceSummaries } from './resilienceSummary.js';
@@ -340,17 +340,20 @@ export async function refreshOpportunitiesLive(): Promise<{ refreshed: number; f
   if (cands.length === 0) return { refreshed: 0, flipped: 0 };
 
   const tickers = cands.map(c => c.ticker);
-  // shares + adjFcfTtm depuis le snapshot (ne bougent qu'aux earnings).
-  const snaps = await prisma.tickerQuantSnapshot.findMany({
-    where: { ticker: { in: tickers } },
-    select: { ticker: true, snapshot: true },
-  });
+  // shares + adjFcfTtm depuis le snapshot (ne bougent qu'aux earnings). On ne lit QUE ces trois
+  // champs, extraits côté Postgres : le JSON complet pèse ~3,4 ko par titre, soit ~2,6 Mo pour
+  // ~760 candidats à chaque rafraîchissement, contre ~40 ko ainsi. C'est du transfert réseau
+  // Neon, plafonné à 5 Go/mois sur le plan Free (épuisé vers le 20 du mois avant ce correctif).
+  const snaps = await prisma.$queryRaw<{ ticker: string; shares: number | null; adjFcf: number | null; fx: number | null }[]>`
+    SELECT ticker,
+           (snapshot->>'sharesOutstanding')::float8 AS shares,
+           (snapshot->>'adjFcfTtm')::float8         AS "adjFcf",
+           (snapshot->>'fcfFxToQuote')::float8      AS fx
+    FROM "TickerQuantSnapshot"
+    WHERE ticker IN (${PrismaSql.join(tickers)})`;
   const fund = new Map<string, { shares: number | null; adjFcf: number | null; fx: number | null }>();
-  for (const s of snaps) {
-    const snap = s.snapshot as { sharesOutstanding?: number | null; adjFcfTtm?: number | null; fcfFxToQuote?: number | null } | null;
-    // fx : ramène le FCF dans la devise du prix (1 sauf ADR publiant en devise étrangère).
-    fund.set(s.ticker, { shares: snap?.sharesOutstanding ?? null, adjFcf: snap?.adjFcfTtm ?? null, fx: snap?.fcfFxToQuote ?? null });
-  }
+  // fx : ramène le FCF dans la devise du prix (1 sauf ADR publiant en devise étrangère).
+  for (const s of snaps) fund.set(s.ticker, { shares: s.shares, adjFcf: s.adjFcf, fx: s.fx });
   // Prix du jour en batch (le ticker app = symbole Yahoo : US direct, non-US déjà suffixé .PA/.SW…).
   const prices = await getYahooBatchQuotes(tickers);
 
@@ -370,7 +373,7 @@ export async function refreshOpportunitiesLive(): Promise<{ refreshed: number; f
     priced.push(c.ticker);
     if (opportunity !== c.opportunity) {
       flipped++;
-      updates.push(prisma.screenerTicker.update({ where: { ticker: c.ticker }, data: { opportunity, oppRefreshedAt: now } }));
+      updates.push(prisma.screenerTicker.update({ where: { ticker: c.ticker }, data: { opportunity, oppRefreshedAt: now }, select: { ticker: true } }));
     }
   }
   await Promise.allSettled(updates);
@@ -403,6 +406,7 @@ async function markScoreFailure(ticker: string, status: Exclude<ScoreOutcome, 's
     data: wasScored
       ? { attempts: { increment: 1 }, lastAttemptAt: new Date() }
       : { status, attempts: { increment: 1 }, lastAttemptAt: new Date() },
+    select: { ticker: true },
   }).catch(() => {});
 }
 
@@ -452,6 +456,7 @@ export async function scoreOne(ticker: string): Promise<ScoreOutcome> {
       await prisma.screenerTicker.update({
         where: { ticker },
         data: { status: 'nodata', lastAttemptAt: new Date(), attempts: { increment: 1 } },
+        select: { ticker: true },
       }).catch(() => {});
       return 'nodata';
     }
@@ -569,6 +574,8 @@ export async function scoreOne(ticker: string): Promise<ScoreOutcome> {
         fundamentalsFingerprint: fingerprint,
         attempts: { increment: 1 },
       },
+      // Sans `select`, Prisma renvoie la ligne entière (sparkline comprise) : transfert Neon inutile.
+      select: { ticker: true },
     });
     return status;
   } catch (e) {
@@ -711,7 +718,7 @@ async function warmChartsPhase(justScored: string[], start: number): Promise<num
     const ned = row?.nextEarningsDate ?? null;
     const timer = new Promise<typeof TIMEOUT_SENTINEL>((res) => setTimeout(() => res(TIMEOUT_SENTINEL), CHART_WARM_MS));
     await Promise.race([warmChartCacheForTicker(ticker, ned).catch(() => {}), timer]);
-    await prisma.screenerTicker.update({ where: { ticker }, data: { chartsWarmedAt: new Date() } }).catch(() => {});
+    await prisma.screenerTicker.update({ where: { ticker }, data: { chartsWarmedAt: new Date() }, select: { ticker: true } }).catch(() => {});
     warmed++;
   }
   return warmed;

@@ -30,6 +30,8 @@ interface NeonProjectPayload {
   name?: string;
   compute_time_seconds?: number;
   active_time_seconds?: number;
+  /** Octets sortis de Neon sur la période (le quota de 5 Go du plan Free). */
+  data_transfer_bytes?: number;
   consumption_period_start?: string;
   consumption_period_end?: string;
 }
@@ -42,6 +44,11 @@ export interface NeonUsage {
   activeHours: number;
   /** Taille moyenne de compute facturée (CU-h / h d'éveil). Plancher NEON_MIN_CU si non mesurable. */
   avgCu: number;
+  /**
+   * Transfert réseau sortant de la période, en octets. C'est LUI qui coupe la base chaque mois
+   * (5 Go sur Free), pas les CU-h : constat du 04/12/2026, coupures à 51 et 58 CU-h sur 100.
+   */
+  transferBytes: number;
   periodStart: Date;
   periodEnd: Date;
   /** true quand l'API ne peuple pas les bornes de période et qu'on retombe sur le mois calendaire. */
@@ -147,6 +154,7 @@ export function parseNeonUsage(project: NeonProjectPayload, now: Date): NeonUsag
     activeHours,
     // Sous ~3 min d'éveil cumulé le rapport n'est pas significatif → plancher du plan.
     avgCu: activeHours > 0.05 ? Math.max(NEON_MIN_CU, cuHours / activeHours) : NEON_MIN_CU,
+    transferBytes: project.data_transfer_bytes ?? 0,
     periodStart: start ?? fallback.periodStart,
     periodEnd: end ?? fallback.periodEnd,
     periodFromCalendar: end == null,
@@ -216,4 +224,51 @@ export function computeDrainBudget(i: DrainBudgetInput): DrainBudget {
 export function budgetToMinutes(allowanceCuH: number, avgCu: number): number {
   const cu = Math.max(NEON_MIN_CU, avgCu);
   return Math.max(0, Math.floor((allowanceCuH / cu) * 60));
+}
+
+export interface TransferBudgetInput {
+  /** Octets déjà sortis sur la période (tous usages : site, crons, drain). */
+  usedBytes: number;
+  periodEnd: Date;
+  now: Date;
+  /** Quota du plan en octets (5 Go sur Free). */
+  monthlyBytes: number;
+  targetShare: number;
+  drainShare: number;
+}
+
+export interface TransferBudget {
+  ceilingBytes: number;
+  remainingBytes: number;
+  daysLeft: number;
+  dailyBytes: number;
+  /** Ce que CE run a le droit de faire sortir de la base. */
+  allowanceBytes: number;
+  exhausted: boolean;
+}
+
+/**
+ * Même répartition que `computeDrainBudget`, appliquée au TRANSFERT RÉSEAU (04/12/2026). Le garde-fou
+ * en CU-h laissait le drain tourner quatre heures par nuit alors que le quota qui coupait vraiment
+ * la base était celui des 5 Go de transfert : novembre s'est arrêté le 21 à 58 CU-h sur 100.
+ */
+export function computeTransferBudget(i: TransferBudgetInput): TransferBudget {
+  const ceilingBytes = i.monthlyBytes * i.targetShare;
+  const remainingBytes = Math.max(0, ceilingBytes - i.usedBytes);
+  const daysLeft = Math.max(1, Math.ceil((i.periodEnd.getTime() - i.now.getTime()) / 86_400_000));
+  const dailyBytes = remainingBytes / daysLeft;
+  return {
+    ceilingBytes,
+    remainingBytes,
+    daysLeft,
+    dailyBytes,
+    allowanceBytes: dailyBytes * i.drainShare,
+    exhausted: remainingBytes <= 0,
+  };
+}
+
+/** Nombre de titres qu'un budget de transfert finance, à un coût par titre estimé ou mesuré. */
+export function transferToTickers(allowanceBytes: number, bytesPerTicker: number): number {
+  if (!(bytesPerTicker > 0)) return 0;
+  return Math.max(0, Math.floor(allowanceBytes / bytesPerTicker));
 }

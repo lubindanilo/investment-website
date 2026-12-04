@@ -208,6 +208,7 @@ async function writeScoreToRows(
       where: { ticker: row.ticker },
       create: { ticker: row.ticker, ...data },
       update: { ...data, scoredAt: new Date() },
+      select: { ticker: true },
     });
     written += 1;
   }
