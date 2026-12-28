@@ -1242,7 +1242,7 @@
     },
     "fcfGrowth5y": {
       "why": "The cash that comes back to each share. A company can grow while creating new shares, which shrinks your slice. Here we measure what really comes back to you, share by share.",
-      "how": "Growth of free cash per share over the last 5 years (free cash is the money left after paying for investments)."
+      "how": "Growth of free cash per share over the last 5 years (free cash is the money left after paying for investments). The rate only appears with at least 3 years, all positive. If free cash is negative in the latest year, the answer is No."
     },
     "fcfMargin": {
       "why": "Out of €100 in sales, how much turns into cash that's actually available, once investments are paid. This is the cash that can be paid back to you or reinvested.",

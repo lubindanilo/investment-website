@@ -25,13 +25,14 @@
 import { yahooLimiter } from '../lib/limiter.js';
 import { computeExcessCash } from './finnhubFundamentals.js';
 import { computeFcfPerShareCagr as computeFcfPerShareCagrYahoo, getYahooMarketCap } from './yahoo.js';
-import { getYahooAnnualBatchCached } from './yahooAnnualStore.js';
+import { annualCashSeries, getYahooAnnualBatchCached } from './yahooAnnualStore.js';
 import { latestStoreTtm } from './intraYearStore.js';
 import { getSecReportingCurrency } from './secEdgar.js';
 import { getFxRateNow } from './fx.js';
 import { reconcileAdsMarketCap, IMPLIED_SHARE_COUNT_MIN, IMPLIED_SHARE_COUNT_MAX } from './marketCapResolve.js';
 import { minorUnitsPerMajor } from './marketTiers.js';
-import type { DerivedMetrics } from '@lubin/shared';
+import { assessFcfTrackRecord } from './fcfTrackRecord.js';
+import type { DerivedMetrics, TimeseriesPoint } from '@lubin/shared';
 
 // Le fetch annuel Yahoo + la persistance sont désormais centralisés dans yahooAnnualStore
 // (store canonique partagé avec les graphiques). Cf. getYahooAnnualBatchCached ci-dessous.
@@ -141,19 +142,19 @@ export async function getYahooFundamentals(
       // windowYears=5) et le plafond naturel de Yahoo avant enrichissement. La profondeur
       // EDGAR est réservée aux GRAPHES, qui fenêtrent selon la période demandée.
       const windowCutoff = new Date(nowMs - 5.5 * 365.25 * 24 * 3600 * 1000).toISOString().slice(0, 10);
-      const series = (type: string) => (batch.get(type) ?? [])
+      const toSeries = (points: TimeseriesPoint[]) => points
         .filter(p => p.date >= windowCutoff)
         .map(p => ({ fiscalYear: Number(p.date.slice(0, 4)), date: p.date, value: p.value }))
         .filter(x => Number.isFinite(x.fiscalYear));
+      const series = (type: string) => toSeries(batch.get(type) ?? []);
 
       const revenue        = series('annualTotalRevenue');
       const netIncome      = series('annualNetIncome');
       const operatingInc   = series('annualOperatingIncome');
       const fcf            = series('annualFreeCashFlow');
       const totalDebt      = series('annualTotalDebt');
-      // Préférence : cash+STI agrégé. Fallback : cash seul si Yahoo ne fournit pas l'agrégé.
-      const cashStiAgg     = series('annualCashAndShortTermInvestments');
-      const cash           = cashStiAgg.length > 0 ? cashStiAgg : series('annualCashAndCashEquivalents');
+      // Trésorerie + placements court terme ; trésorerie seule les exercices où l'agrégé manque.
+      const cash           = toSeries(annualCashSeries(batch));
       const totalAssets    = series('annualTotalAssets');
       const goodwill       = series('annualGoodwill');
       const equity         = series('annualStockholdersEquity');
@@ -212,6 +213,13 @@ export async function getYahooFundamentals(
         fcfPerShareCagr = result.value;
         fcfPerShareCagrReason = result.reason;
       }
+      // Années où le taux est calculable (FCF ET nombre d'actions). Le signe, lui, se lit sur tous
+      // les exercices : une année négative sans nombre d'actions reste une année négative.
+      const shareYears = new Set(shares.filter(s => s.value > 0).map(s => s.fiscalYear));
+      const fcfTrackRecord = assessFcfTrackRecord(
+        fcf.map(f => f.value),
+        fcf.filter(f => shareYears.has(f.fiscalYear)).length,
+      );
 
       // Évolution actions 5Y (déjà split-adj). Garde actions : > 100 %/an n'est jamais organique
       // (événement structurel : IPO récente, émission massive) → null (aucune vraie valeur masquée).
@@ -421,6 +429,7 @@ export async function getYahooFundamentals(
         netMargin,
         revenueCagr,
         fcfPerShareCagr,
+        fcfTrackRecord,
         shareCagr,
         shareCagrSource: shareCagr != null ? 'yahoo' : null,
         fcfMargin,

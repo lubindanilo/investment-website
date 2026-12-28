@@ -2,7 +2,8 @@
  * Calcul des 10 critères chiffrés + métriques dérivées à partir des données Finnhub.
  * Aucune API externe ici — pure logique de transformation.
  */
-import type { Criterion, DerivedMetrics, ValoParams, ValuationResult } from '@lubin/shared';
+import type { Criterion, DerivedMetrics, FcfTrackRecord, ValoParams, ValuationResult } from '@lubin/shared';
+import { publishableFcfGrowth } from './fcfTrackRecord.js';
 import type { FinnhubMetricResponse, FinnhubProfile2, FinnhubQuote } from './finnhub.js';
 import { tt, type Lang } from '../i18n/index.js';
 
@@ -21,6 +22,8 @@ export function computeDerivedMetrics(input: {
   yahooFcfPerShareCagr?: number | null;
   /** Raison spécifique quand yahooFcfPerShareCagr est null (anomalie, données manquantes…) */
   yahooFcfPerShareCagrReason?: string;
+  /** Régularité du FCF : décide si le taux ci-dessus est publiable (cf. fcfTrackRecord.ts). */
+  fcfTrackRecord?: FcfTrackRecord | null;
   /**
    * Override pour la croissance CA 5Y, calculé par régression TTM sur quarterlies Finnhub.
    * Préféré à `revenueGrowth5Y` de Finnhub (qui est endpoint-based, sensible aux outliers).
@@ -397,6 +400,7 @@ export function computeDerivedMetrics(input: {
     netMargin,
     revenueCagr,
     fcfPerShareCagr,
+    fcfTrackRecord: input.fcfTrackRecord ?? null,
     shareCagr,
     shareCagrSource,
     fcfMargin,
@@ -479,16 +483,23 @@ export function buildQuantitativeCriteria(m: DerivedMetrics, lang: Lang = 'fr'):
         ? reasonOr(m, 'revenueCagr', tt(lang, 'revenueGrowth5y.unavailable'), lang)
         : m.revenueCagr > 0.10 ? tt(lang, 'revenueGrowth5y.strong') : tt(lang, 'revenueGrowth5y.weak'),
     },
-    {
-      key: 'fcfGrowth5y',
-      nom: tt(lang, 'fcfGrowth5y.name'),
-      valeur: m.fcfPerShareCagr == null ? NOT_CALC : fmtPct(m.fcfPerShareCagr, perYear),
-      cible: tt(lang, 'fcfGrowth5y.target'),
-      statut: m.fcfPerShareCagr == null ? 'warn' : m.fcfPerShareCagr > 0.10 ? 'pass' : m.fcfPerShareCagr > 0.05 ? 'warn' : 'fail',
-      explication: m.fcfPerShareCagr == null
-        ? reasonOr(m, 'fcfPerShareCagr', tt(lang, 'fcfGrowth5y.unavailable'), lang)
-        : m.fcfPerShareCagr > 0.10 ? tt(lang, 'fcfGrowth5y.strong') : tt(lang, 'fcfGrowth5y.weak'),
-    },
+    (() => {
+      // Dernier exercice négatif → Non. Sans taux publiable → Partiel (cf. fcfTrackRecord.ts).
+      const track = m.fcfTrackRecord;
+      const g = publishableFcfGrowth(m);
+      return {
+        key: 'fcfGrowth5y',
+        nom: tt(lang, 'fcfGrowth5y.name'),
+        valeur: g == null ? NOT_CALC : fmtPct(g, perYear),
+        cible: tt(lang, 'fcfGrowth5y.target'),
+        statut: track === 'negative' ? 'fail' : g == null ? 'warn' : g > 0.10 ? 'pass' : g > 0.05 ? 'warn' : 'fail',
+        explication: track != null && track !== 'solid'
+          ? tt(lang, `fcfGrowth5y.${track}`)
+          : g == null
+            ? reasonOr(m, 'fcfPerShareCagr', tt(lang, 'fcfGrowth5y.unavailable'), lang)
+            : g > 0.10 ? tt(lang, 'fcfGrowth5y.strong') : tt(lang, 'fcfGrowth5y.weak'),
+      } as const;
+    })(),
     (() => {
       const v = m.shareCagr;
       const base = v == null

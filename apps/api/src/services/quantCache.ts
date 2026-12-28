@@ -117,8 +117,13 @@ export interface CachedQuantSnapshot {
  *     IDR +83 %), devise SEC lue sur les faits les plus RÉCENTS (YPF ARS → USD : 32 045× pour
  *     ~18×), capi Finnhub hors d'échelle remplacée par Yahoo (SQM/LTM en pesos : 14 427×), et
  *     nombre d'actions live implicite de la note (HUBG/NTNX en milliers : 0,017× pour 17,7×).
+ * 11 — trois corrections du chemin non-US (28/12/2026) : trimestre récupéré AVANT la note et non
+ *     après (1 072 P/FCF en retard d'un trimestre sur 7 387), trésorerie avec placements court terme
+ *     dans la dette nette et le Cash ROCE (mauvais nom de champ Yahoo), et critère « profits par
+ *     action » sans taux quand le FCF est irrégulier (cf. fcfTrackRecord.ts, tous marchés). Sans
+ *     invalidation, les notes ne se corrigeraient qu'au prochain earnings de chaque titre.
  */
-export const SNAPSHOT_LOGIC_VERSION = 10;
+export const SNAPSHOT_LOGIC_VERSION = 11;
 
 /**
  * P/FCF « live » = capitalisation au prix courant ÷ FCF ajusté TTM.

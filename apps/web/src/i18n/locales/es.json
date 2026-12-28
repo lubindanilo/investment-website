@@ -1242,7 +1242,7 @@
     },
     "fcfGrowth5y": {
       "why": "La caja que le corresponde a cada acción. Una empresa puede crecer creando nuevas acciones, lo que reduce tu parte. Aquí medimos lo que de verdad te corresponde, acción por acción.",
-      "how": "Crecimiento de la caja libre por acción en los últimos 5 años (la caja libre es el dinero que queda tras pagar las inversiones)."
+      "how": "Crecimiento de la caja libre por acción en los últimos 5 años (la caja libre es el dinero que queda tras pagar las inversiones). La tasa solo aparece con al menos 3 años, todos positivos. Si la caja libre es negativa en el último año, la respuesta es No."
     },
     "fcfMargin": {
       "why": "De cada 100 € de ventas, cuánto se convierte en caja realmente disponible, una vez pagadas las inversiones. Es la caja que puede devolvértele o reinvertirse.",

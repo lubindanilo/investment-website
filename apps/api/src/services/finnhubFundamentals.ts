@@ -10,7 +10,8 @@
  */
 import { finnhubLimiter } from '../lib/limiter.js';
 import { fetchWithRetry } from '../lib/retry.js';
-import type { TimeseriesPoint } from '@lubin/shared';
+import type { FcfTrackRecord, TimeseriesPoint } from '@lubin/shared';
+import { assessFcfTrackRecord, yearlyFromTtm } from './fcfTrackRecord.js';
 import { fetchSplitEvents, splitAdjustWithDiscontinuity, normalizeShareScale, type SplitEvent } from './yahooSplits.js';
 import { getEdgarQuarterlySeries, getEdgarAnnualFlowCandidates, EDGAR_ANNUAL_ANCHOR_METRICS, NON_NEGATIVE_FLOW_METRICS } from './secEdgar.js';
 import { reconcileWithEdgar } from './edgarQuarterReconcile.js';
@@ -2074,15 +2075,16 @@ export async function computeOperatingMarginTrendFromQuarterlies(
 export async function computeFcfPerShareCagrFromQuarterlies(
   ticker: string,
   windowYears = 5,
-): Promise<{ value: number | null; reason?: string }> {
+): Promise<{ value: number | null; reason?: string; trackRecord?: FcfTrackRecord | null }> {
   // Utilise FCF_adj TTM (CFO − SBC + CapEx) au lieu du FCF brut.
   // Cohérence avec le reste de l'app qui a switché sur FCF_adj.
   const [fcfAdjTtm, sharesQ] = await Promise.all([
     getAdjustedFcfTtmSeries(ticker, windowYears),
     getReportedTimeseries(ticker, 'shares', 'quarterly', windowYears + 1),
   ]);
+  const trackRecord = assessFcfTrackRecord(yearlyFromTtm(fcfAdjTtm, windowYears));
   if (fcfAdjTtm.length < 4 || sharesQ.length < 8) {
-    return { value: null, reason: 'Moins de 4 TTM FCF_adj ou 8 trimestres shares' };
+    return { value: null, reason: 'Moins de 4 TTM FCF_adj ou 8 trimestres shares', trackRecord };
   }
 
   const sharesSorted = [...sharesQ].sort((a, b) => a.date.localeCompare(b.date));
@@ -2101,15 +2103,15 @@ export async function computeFcfPerShareCagrFromQuarterlies(
   const win = windowed(fcfPsTtm, windowYears);
   // Minimum 8 TTM positifs sinon la régression sur peu de points donne des résultats aberrants
   // (cas AMZN dont le FCF_adj est négatif la moitié du temps → 4-6 pts résiduels → slope explosif).
-  if (win.length < 8) return { value: null, reason: `Trop peu de TTM FCF/action positifs (${win.length}/8 minimum) — FCF/action_adj souvent négatif sur la période` };
+  if (win.length < 8) return { value: null, reason: `Trop peu de TTM FCF/action positifs (${win.length}/8 minimum) — FCF/action_adj souvent négatif sur la période`, trackRecord };
 
   const gap = detectDiscontinuity(win);
-  if (gap) return { value: null, reason: discontinuityReason(gap) };
+  if (gap) return { value: null, reason: discontinuityReason(gap), trackRecord };
 
   const r = regressLogGrowth(win);
-  if (!r) return { value: null, reason: 'Régression non calculable' };
+  if (!r) return { value: null, reason: 'Régression non calculable', trackRecord };
   console.log(`[fcfPsRegress ${ticker}] ${r.n} TTM (FCF_adj) | ${r.first.date}(${r.first.value.toFixed(2)}) → ${r.last.date}(${r.last.value.toFixed(2)}) → ${(r.rate * 100).toFixed(2)}%/an`);
-  return { value: r.rate };
+  return { value: r.rate, trackRecord };
 }
 
 /**

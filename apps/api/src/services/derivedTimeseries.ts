@@ -25,7 +25,7 @@
  */
 import type { RatioMetricKey, TimeseriesFreq, TimeseriesPoint } from '@lubin/shared';
 import { getReportedTimeseries, getAdjustedFcfTtmSeries } from './finnhubFundamentals.js';
-import { getYahooAnnualBatchCached } from './yahooAnnualStore.js';
+import { annualCashSeries, getYahooAnnualBatchCached } from './yahooAnnualStore.js';
 import {
   loadIntraYearSet, rollingYearSum, seriesDeviation, agreesWithAnnual, type IntraCadence,
 } from './intraYearStore.js';
@@ -289,7 +289,7 @@ async function computeAnnualRatio(ticker: string, symbol: string, ratio: Compute
     operatingMargin: ['annualOperatingIncome', 'annualTotalRevenue'],
     fcfMargin:       ['annualFreeCashFlow', 'annualTotalRevenue'],
     cashConversion:  ['annualFreeCashFlow', 'annualNetIncome', 'annualTotalRevenue'],
-    netDebtFcf:      ['annualFreeCashFlow', 'annualTotalRevenue', 'annualTotalDebt', 'annualCashAndCashEquivalents'],
+    netDebtFcf:      ['annualFreeCashFlow', 'annualTotalRevenue', 'annualTotalDebt', 'annualCashAndShortTermInvestments', 'annualCashAndCashEquivalents'],
   };
   const batch = await getYahooAnnualBatchCached(ticker, symbol, TYPES[ratio], Date.now());
   const get = (type: string) => batch?.get(type) ?? [];
@@ -301,7 +301,7 @@ async function computeAnnualRatio(ticker: string, symbol: string, ratio: Compute
   } else if (ratio === 'cashConversion') {
     raw = divideByYear(get('annualFreeCashFlow'), dropImmaterialDenominator(get('annualNetIncome'), get('annualTotalRevenue'), d => d.slice(0, 4)), scale);
   } else { // netDebtFcf
-    const netDebt = subtractByYear(get('annualTotalDebt'), get('annualCashAndCashEquivalents'));
+    const netDebt = subtractByYear(get('annualTotalDebt'), annualCashSeries(batch));
     // Même garde-fou qu'en trimestriel US, indexé par exercice.
     raw = divideByYear(netDebt, dropImmaterialDenominator(get('annualFreeCashFlow'), get('annualTotalRevenue'), d => d.slice(0, 4)), scale);
   }

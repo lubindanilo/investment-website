@@ -1268,7 +1268,7 @@
     },
     "fcfGrowth5y": {
       "why": "Le cash qui revient à chaque action. Une entreprise peut grandir tout en créant de nouvelles actions, ce qui réduit ta part. Ici on mesure ce qui te revient vraiment, action par action.",
-      "how": "Croissance du cash libre par action sur les 5 dernières années (le cash libre, c'est l'argent qui reste après avoir payé les investissements)."
+      "how": "Croissance du cash libre par action sur les 5 dernières années (le cash libre, c'est l'argent qui reste après avoir payé les investissements). Le taux n'apparaît qu'avec au moins 3 années, toutes positives. Si le cash libre est négatif la dernière année, la réponse est Non."
     },
     "fcfMargin": {
       "why": "Sur 100 € de ventes, combien se transforment en cash réellement disponible, une fois les investissements payés. C'est ce cash qui peut t'être reversé ou réinvesti.",
