@@ -13,7 +13,8 @@ import { prisma } from '../db/client.js';
 import { loadQuantData } from '../services/quantSnapshot.js';
 import { getServableSnapshot, getCachedSnapshot, getCachedSnapshotsBatch } from '../services/quantCache.js';
 import { buildQuantitativeCriteria, buildValuation } from '../services/derivedMetrics.js';
-import { getTop, refreshOpportunitiesLive } from '../services/screener.js';
+import { getTop } from '../services/screener.js';
+import { refreshOpportunitiesLive } from '../services/opportunitiesLive.js';
 import { getResilienceStars } from '../services/resilienceStars.js';
 import { PUBLISHED_RESILIENCE_VERSION, isPublishedResilienceAnalysis } from '../services/resiliencePublished.js';
 import { computeAndCache, FREE_WATCHLIST_LIMIT } from '../services/watchlistSnapshot.js';
@@ -503,7 +504,7 @@ export async function analyzeWatchlist(userId: string, lang: Lang, detail: Watch
 /** screen_stocks — meilleures notes filtrées (mêmes options que /api/screener/top). */
 export async function screenStocks(f: ScreenFilters) {
   // Vue opportunités : on ré-évalue le flag au prix du jour (best-effort, throttlé ~10 min).
-  if (f.onlyOpportunities) await refreshOpportunitiesLive().catch(() => {});
+  if (f.onlyOpportunities) await refreshOpportunitiesLive();
   return getTop({
     minRatio: f.minRatio,
     maxPfcf: f.maxPfcf,

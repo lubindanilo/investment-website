@@ -31,6 +31,7 @@ import { compareRouter } from './routes/compare.js';
 import { authRouter } from './routes/auth.js';
 import { sitemapRouter } from './routes/sitemap.js';
 import { seoPrerenderRouter } from './routes/seoPrerender.js';
+import { seoSnapshotRouter } from './routes/seoSnapshot.js';
 import { seoOfferPrerenderRouter } from './routes/seoOfferPrerender.js';
 import { billingRouter, meRouter } from './routes/billing.js';
 import { stripeWebhookRouter } from './routes/stripeWebhook.js';
@@ -120,6 +121,8 @@ app.use('/api/me', meRouter);
 // Vérificateur public de visibilité IA — sans authentification (outil d'acquisition).
 // Le router porte lui-même le préfixe /ai-visibility de ses routes.
 app.use('/api', aiVisibilityRouter);
+// Instantané SEO partagé entre lambdas via le CDN (usage interne, URL à segment secret).
+app.use('/api', seoSnapshotRouter);
 
 // Sitemap dynamique — accessible à DEUX chemins :
 //   - /api/sitemap.xml      (chemin direct, utile en dev local sans rewrite)

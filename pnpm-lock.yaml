@@ -38,6 +38,9 @@ importers:
       '@sentry/node':
         specifier: ^10.53.1
         version: 10.53.1
+      '@vercel/functions':
+        specifier: ^3.7.0
+        version: 3.7.0
       bcryptjs:
         specifier: ^3.0.3
         version: 3.0.3

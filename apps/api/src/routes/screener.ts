@@ -15,7 +15,8 @@ import type { ScreenerResilienceBand, ScreenerSortCol, ScreenerSortDir, TickerSu
 import { asyncHandler, ApiError } from '../middleware/error.js';
 import { optionalAuth, requireAuth } from '../middleware/auth.js';
 import { requireOwner } from '../middleware/owner.js';
-import { decodeScreenerCursor, seedRegion, tick, getTop, getTopPage, getStats, getSectors, refreshOpportunitiesLive } from '../services/screener.js';
+import { decodeScreenerCursor, seedRegion, tick, getTop, getTopPage, getStats, getSectors } from '../services/screener.js';
+import { refreshOpportunitiesLive } from '../services/opportunitiesLive.js';
 import { getMarketBeat, getForwardCompare } from '../services/marketBeat.js';
 import { getPublishedResilienceSummaries } from '../services/resilienceSummary.js';
 import { getResilienceStars } from '../services/resilienceStars.js';
@@ -122,10 +123,9 @@ screenerRouter.get('/top', optionalAuth, asyncHandler(async (req: Request, res: 
   const onlyOpportunities = req.query.opportunities === 'true';
   // Vue « opportunités » : on ré-évalue le flag AU PRIX DU JOUR avant de filtrer (auto-throttlé
   // ~10 min). La pépite dépend du cours → on ne veut pas servir un flag figé au dernier earnings.
-  // Best-effort : si Yahoo flanche, on sert les flags en cache.
-  if (onlyOpportunities) {
-    await refreshOpportunitiesLive().catch(() => {});
-  }
+  // Best-effort et borné dans le temps : si Yahoo flanche ou traîne, on sert les flags en base, et
+  // la réponse n'est pas mise en cache, pour que la vue suivante ait les flags recotés.
+  const flagsFresh = onlyOpportunities ? (await refreshOpportunitiesLive()).complete : true;
   const page = await getTopPage({
     minRatio: num(req.query.minRatio),
     maxPfcf: num(req.query.maxPfcf),
@@ -144,7 +144,7 @@ screenerRouter.get('/top', optionalAuth, asyncHandler(async (req: Request, res: 
   // publique (aucune donnée d'utilisateur ici), et le CDN clé sur l'URL complète, donc chaque
   // combinaison de filtres a son entrée. Sans cet en-tête, chaque affichage de la page tapait
   // Postgres et empêchait Neon de se suspendre (cf. lib/publicCache.ts).
-  res.setHeader('Cache-Control', cursor ? 'private, no-store' : publicCacheControl(CDN_TTL.quotes));
+  res.setHeader('Cache-Control', cursor ? 'private, no-store' : flagsFresh ? publicCacheControl(CDN_TTL.quotes) : 'no-store');
   res.json(page);
 }));
 
@@ -402,7 +402,7 @@ async function pickShowcaseRows(count: number): Promise<ShowcaseRow[]> {
   if (out.length) return out;
 
   // Dernier recours : les opportunités du moment, ramenées à la forme de la vitrine.
-  await refreshOpportunitiesLive().catch(() => {});
+  await refreshOpportunitiesLive();
   const top = await getTop({ onlyOpportunities: true, minMax: 8, limit: count + 4 });
   return top.slice(0, count).map(r => ({
     ticker: r.ticker, name: r.name, sector: r.sector,

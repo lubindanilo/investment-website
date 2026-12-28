@@ -21,7 +21,7 @@ import type {
   ScreenerSortCol,
   ScreenerSortDir,
 } from '@lubin/shared';
-import { Prisma as PrismaSql, type Prisma } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
 import { getStockSymbols } from './finnhub.js';
 import { getPublishedResilienceSummaries } from './resilienceSummary.js';
@@ -31,8 +31,8 @@ import { isNonOperatingVehicle } from '../lib/nonOperatingVehicle.js';
 import { getSparkSeries } from './priceSeries.js';
 import { computeLivePfcf } from './quantCache.js';
 import { warmChartCacheForTicker } from './chartWarm.js';
-import { getPfcfHistory, pfcfPercentile, pfcfDecileThreshold, isOpportunity, PFCF_OPP_MIN_SCORE10, PFCF_OPP_MAX } from './pfcfHistory.js';
-import { getYahooBatchQuotes, getYahooMarketCap } from './yahoo.js';
+import { getPfcfHistory, pfcfPercentile, pfcfDecileThreshold, isOpportunity, PFCF_OPP_MIN_SCORE10 } from './pfcfHistory.js';
+import { getYahooMarketCap } from './yahoo.js';
 import { ttlForPfcfSeries } from './earnings.js';
 import { marketCapToUsd, DAYAFTER_CAP_USD, MID_CAP_USD, HIGH_SCORE_RATIO } from './marketTiers.js';
 import { resolveMarketCap } from './marketCapResolve.js';
@@ -309,80 +309,6 @@ async function computeOpportunityAtScore(
   // Seuil décile figé → permet la ré-évaluation LIVE (pfcf_live ≤ seuil) avec juste le prix du jour.
   const pfcfDecile10 = pfcfDecileThreshold(pts);
   return { opportunity: isOpportunity(pct, pfcfTTM, score10), pfcfPercentile: pct, pfcfDecile10 };
-}
-
-/** Fraîcheur du flag opportunity en LIVE : au-delà, on recalcule au prix du jour. */
-const OPP_LIVE_TTL_MS = 10 * 60_000;
-
-/**
- * Ré-évalue le flag « opportunité » EN LIVE (prix du jour) pour les candidats (note ≥ 8) dont
- * le seuil décile est connu et qui n'ont pas été rafraîchis depuis OPP_LIVE_TTL_MS.
- *
- * La pépite dépend du P/FCF courant, donc du cours, qui bouge chaque jour — la cadence earnings
- * ne suffit pas. On ne re-fetche PAS les fondamentaux : shares, adjFcfTtm (snapshot) et le seuil
- * décile (figé au scoring) sont en cache ; seul le PRIX est récupéré en live, en batch Yahoo
- * (~40 symboles/requête → tout l'univers candidat en quelques requêtes). Auto-throttlé via
- * oppRefreshedAt : la 1ʳᵉ requête après 10 min paie le batch (~qq s), les suivantes sont instantanées.
- *
- *   opportunité = note ≥ 8  ET  0 < pfcf_live < 25  ET  pfcf_live ≤ pfcfDecile10
- */
-export async function refreshOpportunitiesLive(): Promise<{ refreshed: number; flipped: number }> {
-  const cutoff = new Date(Date.now() - OPP_LIVE_TTL_MS);
-  const cands = await prisma.screenerTicker.findMany({
-    where: {
-      status: 'scored',
-      scoreRatio: { gte: 0.75 },           // score10 ≥ 8 ⟺ ratio ≥ 0.75
-      pfcfDecile10: { not: null },
-      OR: [{ oppRefreshedAt: null }, { oppRefreshedAt: { lt: cutoff } }],
-    },
-    select: { ticker: true, pfcfDecile10: true, opportunity: true },
-  });
-  if (cands.length === 0) return { refreshed: 0, flipped: 0 };
-
-  const tickers = cands.map(c => c.ticker);
-  // shares + adjFcfTtm depuis le snapshot (ne bougent qu'aux earnings). On ne lit QUE ces trois
-  // champs, extraits côté Postgres : le JSON complet pèse ~3,4 ko par titre, soit ~2,6 Mo pour
-  // ~760 candidats à chaque rafraîchissement, contre ~40 ko ainsi. C'est du transfert réseau
-  // Neon, plafonné à 5 Go/mois sur le plan Free (épuisé vers le 20 du mois avant ce correctif).
-  const snaps = await prisma.$queryRaw<{ ticker: string; shares: number | null; adjFcf: number | null; fx: number | null }[]>`
-    SELECT ticker,
-           (snapshot->>'sharesOutstanding')::float8 AS shares,
-           (snapshot->>'adjFcfTtm')::float8         AS "adjFcf",
-           (snapshot->>'fcfFxToQuote')::float8      AS fx
-    FROM "TickerQuantSnapshot"
-    WHERE ticker IN (${PrismaSql.join(tickers)})`;
-  const fund = new Map<string, { shares: number | null; adjFcf: number | null; fx: number | null }>();
-  // fx : ramène le FCF dans la devise du prix (1 sauf ADR publiant en devise étrangère).
-  for (const s of snaps) fund.set(s.ticker, { shares: s.shares, adjFcf: s.adjFcf, fx: s.fx });
-  // Prix du jour en batch (le ticker app = symbole Yahoo : US direct, non-US déjà suffixé .PA/.SW…).
-  const prices = await getYahooBatchQuotes(tickers);
-
-  const now = new Date();
-  const priced: string[] = [];
-  const updates: Promise<unknown>[] = [];
-  let flipped = 0;
-  for (const c of cands) {
-    const f = fund.get(c.ticker);
-    const price = prices.get(c.ticker.toUpperCase()) ?? null;
-    if (price == null || price <= 0 || !f || f.shares == null || f.shares <= 0 || f.adjFcf == null || f.adjFcf === 0) {
-      continue; // prix ou fondamentaux indispo → on ne touche rien (re-tenté au prochain passage)
-    }
-    const livePfcf = computeLivePfcf(price, f.shares, f.adjFcf, f.fx);
-    if (livePfcf == null) continue;
-    const opportunity = livePfcf < PFCF_OPP_MAX && c.pfcfDecile10 != null && livePfcf <= c.pfcfDecile10;
-    priced.push(c.ticker);
-    if (opportunity !== c.opportunity) {
-      flipped++;
-      updates.push(prisma.screenerTicker.update({ where: { ticker: c.ticker }, data: { opportunity, oppRefreshedAt: now }, select: { ticker: true } }));
-    }
-  }
-  await Promise.allSettled(updates);
-  // Marque comme rafraîchis (10 min) tous les titres effectivement évalués (prix obtenu).
-  if (priced.length) {
-    await prisma.screenerTicker.updateMany({ where: { ticker: { in: priced } }, data: { oppRefreshedAt: now } }).catch(() => {});
-  }
-  console.log(`[screener opp-live] ${priced.length}/${cands.length} ré-évalués au prix du jour, ${flipped} basculés`);
-  return { refreshed: priced.length, flipped };
 }
 
 /**

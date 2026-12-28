@@ -32,10 +32,17 @@
  * était épuisé vers le 20 de chaque mois, et ce module relisait ~6 Mo (28 700 lignes) à chaque
  * démarrage à froid d'une lambda servant un robot. À 500 lignes, le chargement pèse ~100 ko.
  *
+ * INSTANTANÉ PARTAGÉ ENTRE INSTANCES (28/12/2026). La mémoire du process ne protège que les rafales.
+ * Or les robots arrivent surtout un par un, chacun sur une lambda froide : une dizaine de requêtes
+ * en 48 min tenaient Neon éveillé ~25 min, même pour rendre un 404. En production, une instance
+ * froide lit donc d'abord l'instantané sur le CDN (route /api/seo-snapshot, routes/seoSnapshot.ts),
+ * qui ne relit la base qu'une fois par jour. Tout échec de ce chemin retombe sur la base.
+ *
  * ⚠️ RÉSERVÉ AU CHEMIN BOT. Les routes humaines (`/api/analyze`, `/api/screener/*`) gardent leurs
  * requêtes : elles servent de l'intraday ou des données par utilisateur, que cet instantané ne
  * porte pas. Ne jamais y brancher une réponse qui dépend de l'utilisateur.
  */
+import { createHmac } from 'node:crypto';
 import { prisma } from '../db/client.js';
 
 /** Colonnes réellement lues par le pré-rendu bot : l'union des 8 `select` d'origine, rien de plus. */
@@ -94,8 +101,10 @@ export const seoTopN = (): number => {
   return Number.isInteger(raw) && raw > 0 ? raw : DEFAULT_TOP_N;
 };
 
-async function fetchSnapshot(): Promise<SeoSnapshot> {
-  const rows = await prisma.screenerTicker.findMany({
+/** Lit le périmètre SEO en base. Exporté pour la route CDN, qui ne doit JAMAIS passer par
+ *  `getSnapshot` : elle se rappellerait elle-même à travers le CDN. */
+export async function readSeoRowsFromDb(): Promise<SeoTickerRow[]> {
+  return prisma.screenerTicker.findMany({
     where: { status: 'scored', marketCapUsd: { not: null } },
     // Capi en USD (comparable entre places), départage par ticker pour un périmètre stable.
     orderBy: [{ marketCapUsd: 'desc' }, { ticker: 'asc' }],
@@ -106,6 +115,44 @@ async function fetchSnapshot(): Promise<SeoSnapshot> {
       marketCap: true, scoreRatio: true, exchange: true, status: true, lastScoredAt: true,
     },
   });
+}
+
+/**
+ * Segment d'URL secret de la route partagée. Le contenu est celui des fiches déjà publiques, mais
+ * l'exposer en un seul JSON devinable rendrait trivial l'aspiration des notes. Il est dans l'URL et
+ * non dans un en-tête parce que le CDN ne clé que sur l'URL : avec un en-tête, il servirait la
+ * réponse en cache à n'importe qui. null sans AUTH_SECRET : le chemin CDN est alors désactivé.
+ */
+export function seoSnapshotKey(): string | null {
+  const secret = process.env.AUTH_SECRET;
+  return secret ? createHmac('sha256', secret).update('seo-snapshot:v1').digest('hex').slice(0, 32) : null;
+}
+
+/** Couvre un MISS complet (lambda froide + réveil de Neon) sans faire patienter un robot plus. */
+const CDN_TIMEOUT_MS = 8_000;
+
+/** Lit l'instantané sur le CDN. null = chemin inactif ou en échec, l'appelant lit la base. */
+async function readSeoRowsFromCdn(): Promise<SeoTickerRow[] | null> {
+  const key = seoSnapshotKey();
+  // Production seulement : une preview lirait l'instantané d'un autre déploiement.
+  if (process.env.VERCEL_ENV !== 'production' || !key) return null;
+  try {
+    const site = (process.env.SITE_URL || 'https://lubin-investment.com').replace(/\/$/, '');
+    const res = await fetch(`${site}/api/seo-snapshot/${key}`, { signal: AbortSignal.timeout(CDN_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const { rows } = await res.json() as { rows?: (Omit<SeoTickerRow, 'lastScoredAt'> & { lastScoredAt: string | null })[] };
+    if (!Array.isArray(rows) || rows.length === 0) throw new Error('instantané vide');
+    console.log(`[seoSnapshot] ${rows.length} fiches lues sur le CDN (${res.headers.get('x-vercel-cache') ?? '?'})`);
+    // JSON n'a pas de type date : les gabarits appellent des méthodes de Date sur ce champ.
+    return rows.map(r => ({ ...r, lastScoredAt: r.lastScoredAt ? new Date(r.lastScoredAt) : null }));
+  } catch (e) {
+    console.warn(`[seoSnapshot] CDN indisponible, lecture en base : ${(e as Error).message}`);
+    return null;
+  }
+}
+
+async function fetchSnapshot(): Promise<SeoSnapshot> {
+  const rows = await readSeoRowsFromCdn() ?? await readSeoRowsFromDb();
 
   const byTicker = new Map<string, SeoTickerRow>();
   const sectors = new Set<string>();
