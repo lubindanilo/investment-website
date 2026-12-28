@@ -30,6 +30,20 @@ export async function buildAndCacheQuantSnapshot(
     includeNews: false,
     includeEarnings: opts.includeEarnings ?? false,
     log: false,
+    // Titres servis par Yahoo : le store intra-annuel se rafraîchit AVANT la note, pas après. Le
+    // P/FCF douze mois glissants se lit dans ce store : rempli après coup, il laissait chaque note
+    // un trimestre en retard jusqu'aux résultats suivants. Mesuré le 28/12/2026 : 1 072 titres sur
+    // 7 387, dont Samsung Heavy (010140.KS), noté 33 s avant l'arrivée de son T3 et affiché à 3,8×
+    // pour 7,3× réels. Deux sources complémentaires, l'une après l'autre (même ligne de store) :
+    //   1. Yahoo trimestriel : fenêtre glissante ~5 trim, accumulation append-only → comble vers le
+    //      passé au fil des publications.
+    //   2. stockanalysis.com intra-annuel : jusqu'à 20 périodes (5 ans quarterly OU 10 ans
+    //      semestriel selon la cadence native) → couverture HISTORIQUE dès le premier scoring.
+    // Best-effort, jamais bloquant. ~3 req/s sur stockanalysis (throttle interne au service).
+    beforeYahooFundamentals: async (yahooSymbol) => {
+      await accumulateYahooQuarterly(ticker, yahooSymbol, Date.now()).catch(() => {});
+      await accumulateStockanalysisQuarterly(ticker, Date.now()).catch(() => {});
+    },
   });
 
   const chiffres = buildQuantitativeCriteria(quant.metrics);
@@ -74,17 +88,11 @@ export async function buildAndCacheQuantSnapshot(
   // pour que le screener écrive une note cohérente avec le cache et stable côté client.
   const effective = await writeCachedSnapshot(ticker, snapshot);
 
-  // Titres non-US : on ACCUMULE en arrière-plan trois sources complémentaires :
-  //   1. Yahoo trimestriel : fenêtre glissante ~5 trim, accumulation append-only → comble vers le
-  //      passé au fil des publications.
-  //   2. stockanalysis.com intra-annuel : jusqu'à 20 périodes (5 ans quarterly OU 10 ans
-  //      semestriel selon la cadence native) → couverture HISTORIQUE dès le premier scoring.
-  //   3. stockanalysis.com annuel : ~5 exercices, pour les titres hors périmètre EDGAR (pas de
-  //      dépôt SEC) que Yahoo plafonne à ~4. Auto-gaté sur la profondeur déjà en base.
-  // Best-effort, jamais bloquant. ~3 req/s sur stockanalysis (throttle interne au service).
+  // Profondeur ANNUELLE stockanalysis (~5 exercices), pour les titres hors périmètre EDGAR que
+  // Yahoo plafonne à ~4. Reste APRÈS la note, à dessein : le store est append-only, donc passer
+  // devant ferait primer ces exercices sur ceux de Yahoo, référence de la carte. Auto-gaté sur la
+  // profondeur déjà en base. Best-effort. Le trimestriel, lui, passe avant (cf. plus haut).
   if (quant.fundamentalsSource === 'yahoo' && quant.yahooSymbol) {
-    await accumulateYahooQuarterly(ticker, quant.yahooSymbol, Date.now()).catch(() => {});
-    await accumulateStockanalysisQuarterly(ticker, Date.now()).catch(() => {});
     await accumulateStockanalysisAnnual(ticker, Date.now()).catch(() => {});
   } else if (quant.fundamentalsSource === 'finnhub' && !ticker.includes('.')) {
     // US : Finnhub + EDGAR couvrent la quasi-totalité. Mais un émetteur étranger coté US

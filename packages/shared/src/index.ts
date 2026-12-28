@@ -206,10 +206,22 @@ export interface MarketShare {
 
 // ─── Fondamentaux dérivés ─────────────────────────────────────────────────
 
+/**
+ * Régularité du FCF sur ~5 exercices (cf. apps/api/src/services/fcfTrackRecord.ts).
+ *  - solid     : au moins 3 exercices, tous positifs → le taux de croissance est publiable ;
+ *  - short     : moins de 3 exercices ;
+ *  - irregular : au moins un exercice négatif, mais pas le dernier ;
+ *  - negative  : dernier exercice négatif ou nul.
+ */
+export type FcfTrackRecord = 'solid' | 'short' | 'irregular' | 'negative';
+
 export interface DerivedMetrics {
   netMargin: number | null;
   revenueCagr: number | null;
+  /** Taux BRUT, base de la valorisation. Pour la note et l'affichage : publishableFcfGrowth(). */
   fcfPerShareCagr: number | null;
+  /** Absent des snapshots antérieurs à la génération 11. */
+  fcfTrackRecord?: FcfTrackRecord | null;
   /**
    * Croissance FCF/action MOYENNE des 2 derniers exercices (YoY), base annuelle Yahoo.
    * Source du défaut de croissance en valorisation (moyenne 2 ans − 2 pts).

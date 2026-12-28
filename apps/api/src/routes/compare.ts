@@ -25,6 +25,7 @@ import { getPfcfHistory, pfcfPercentile as computePfcfPercentile } from '../serv
 import { asyncHandler, ApiError } from '../middleware/error.js';
 import { analyzeLimiter } from '../middleware/rateLimit.js';
 import { optionalAuth } from '../middleware/auth.js';
+import { publishableFcfGrowth } from '../services/fcfTrackRecord.js';
 import { isProActive } from '../services/stripe.js';
 import { prisma } from '../db/client.js';
 import { CDN_TTL, publicCacheControl } from '../lib/publicCache.js';
@@ -42,7 +43,7 @@ const toData = (s: CriterionStatus): DataStatus => (s === 'pass' ? 'good' : s ==
 const NUM_BY_KEY: Record<string, (m: DerivedMetrics) => number | null> = {
   netMargin: m => m.netMargin,
   revenueGrowth5y: m => m.revenueCagr,
-  fcfGrowth5y: m => m.fcfPerShareCagr,
+  fcfGrowth5y: m => publishableFcfGrowth(m),
   shareCount5y: m => m.shareCagr,
   fcfMargin: m => m.fcfMargin,
   revenuePerEmployeeGrowth5y: m => m.revenuePerEmployeeCagr ?? null,

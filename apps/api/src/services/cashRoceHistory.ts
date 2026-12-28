@@ -19,7 +19,7 @@
  * du graphique = la valeur affichée dans le critère.
  */
 import { getAdjustedFcfTtmSeries, getCapitalEmployedSeries, computeExcessCash } from './finnhubFundamentals.js';
-import { getYahooAnnualBatchCached } from './yahooAnnualStore.js';
+import { annualCashSeries, getYahooAnnualBatchCached } from './yahooAnnualStore.js';
 import { loadIntraYearSet, agreesWithAnnual, seriesDeviation, type IntraCadence } from './intraYearStore.js';
 import { resolveYahooTicker } from './yahooResolve.js';
 import type { TimeseriesFreq, TimeseriesPoint } from '@lubin/shared';
@@ -246,17 +246,16 @@ async function getCashRoceHistoryAnnualYahoo(ticker: string, yahooSymbol: string
   ];
   const batch = await getYahooAnnualBatchCached(ticker, yahooSymbol, TYPES, Date.now());
   const get = (type: string) => batch?.get(type) ?? [];
-  const [fcf, assets, curLiab, goodwill, cashSti, cashOnly, revenue, equity, totalDebt] = [
+  const [fcf, assets, curLiab, goodwill, revenue, equity, totalDebt] = [
     get('annualFreeCashFlow'), get('annualTotalAssets'), get('annualCurrentLiabilities'),
-    get('annualGoodwill'), get('annualCashAndShortTermInvestments'), get('annualCashAndCashEquivalents'),
-    get('annualTotalRevenue'), get('annualStockholdersEquity'), get('annualTotalDebt'),
+    get('annualGoodwill'), get('annualTotalRevenue'), get('annualStockholdersEquity'), get('annualTotalDebt'),
   ];
   if (fcf.length === 0 || assets.length === 0) {
     console.warn(`[cashRoce ${yahooSymbol}] EU pas assez de données (fcf=${fcf.length}, assets=${assets.length})`);
     return [];
   }
-  // Préférence : cash+STI agrégé. Fallback : cash seul.
-  const cash = cashSti.length > 0 ? cashSti : cashOnly;
+  // Même trésorerie que la carte : placements court terme compris (cf. annualCashSeries).
+  const cash = annualCashSeries(batch);
 
   const cutoffMs = Date.now() - years * 365.25 * 24 * 3600 * 1000;
 

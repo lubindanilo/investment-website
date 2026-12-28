@@ -33,7 +33,8 @@ import { getEarningsInfo } from './earnings.js';
 import type { EarningsInfo } from '@lubin/shared';
 import { computeDerivedMetrics } from './derivedMetrics.js';
 import { getRevenuePerEmployee, applyRevenuePerEmployee } from './employeesStore.js';
-import type { DerivedMetrics } from '@lubin/shared';
+import type { DerivedMetrics, FcfTrackRecord } from '@lubin/shared';
+import { assessFcfTrackRecord } from './fcfTrackRecord.js';
 import { computeLivePfcf, type CachedQuantSnapshot } from './quantCache.js';
 import { getFxRateNow } from './fx.js';
 import { resolveReportingCurrency } from './reportingCurrency.js';
@@ -88,10 +89,17 @@ export interface LoadQuantOptions {
    * getServableSnapshot().
    */
   cached?: CachedQuantSnapshot | null;
+  /**
+   * Appelé avec le symbole Yahoo résolu, JUSTE AVANT la lecture des fondamentaux Yahoo. Le scoring
+   * y rafraîchit le store intra-annuel, dont dépend le P/FCF douze mois glissants
+   * (cf. latestStoreTtm). Absent sur les chemins où un visiteur attend : ce rafraîchissement coûte
+   * plusieurs requêtes sources. Best-effort : un échec ne bloque jamais le calcul.
+   */
+  beforeYahooFundamentals?: (yahooSymbol: string) => Promise<void>;
 }
 
 export async function loadQuantData(ticker: string, opts: LoadQuantOptions = {}): Promise<QuantData> {
-  const { includeNews = true, includeEarnings = true, log = true, cached } = opts;
+  const { includeNews = true, includeEarnings = true, log = true, cached, beforeYahooFundamentals } = opts;
   const t0 = Date.now();
   const ms = () => Date.now() - t0;
 
@@ -163,7 +171,7 @@ export async function loadQuantData(ticker: string, opts: LoadQuantOptions = {})
   // On ne le fait pas pour les tickers suffixés (EU/Asie) qui partent sur Yahoo : éviterait
   // des appels Finnhub inutiles (qui 403 et consomment le limiteur).
   const runFinancials = () => Promise.all([
-    timed('fh fcfPs regress',  computeFcfPerShareCagrFromQuarterlies(ticker, 5)).catch(() => ({ value: null as number | null, reason: 'Erreur calcul' as string | undefined })),
+    timed('fh fcfPs regress',  computeFcfPerShareCagrFromQuarterlies(ticker, 5)).catch(() => ({ value: null as number | null, reason: 'Erreur calcul' as string | undefined, trackRecord: null as FcfTrackRecord | null | undefined })),
     timed('fh rev regress',    computeRevenueGrowthFromQuarterlies(ticker, 5)).catch(() => ({ value: null as number | null, reason: 'Erreur calcul' as string | undefined })),
     timed('fh shares regress', computeSharesGrowthFromQuarterlies(ticker, 5)).catch(() => ({ value: null as number | null, reason: 'Erreur calcul' as string | undefined })),
     timed('fh opLev regress',  computeOperatingMarginTrendFromQuarterlies(ticker, 5)).catch(() => ({ value: null as number | null, reason: 'Erreur calcul' as string | undefined })),
@@ -274,6 +282,10 @@ export async function loadQuantData(ticker: string, opts: LoadQuantOptions = {})
         fcfPsCagrReason = undefined;
       }
     }
+    // Régularité jugée sur la même base que le taux : 12 mois glissants, sinon exercices Yahoo.
+    const fcfTrackRecord = fhFcfPs.trackRecord ?? assessFcfTrackRecord(
+      (sharesHistory ?? []).filter(p => p.fcf != null && p.dilutedShares > 0).map(p => p.fcf!),
+    );
 
     // Shares growth : fallback Yahoo annual si Finnhub quarterly KO
     let sharesCagrValue = fhShares.value;
@@ -299,6 +311,7 @@ export async function loadQuantData(ticker: string, opts: LoadQuantOptions = {})
         companyFromSource = resolved.longName ?? null;
         yahooDayChangePct = resolved.dayChangePct ?? null;
         const rc = await resolveReportingCurrency(ticker, resolved.symbol, resolved.currency, secProfile?.currency ?? null).catch(() => null);
+        await beforeYahooFundamentals?.(resolved.symbol).catch(() => {});
         const yfund = await timed('yahoo fundamentals (ADR)', getYahooFundamentals(ticker, resolved.symbol, resolved.price, resolved.currency, resolved.longName ?? null, { reportingCurrency: rc?.currency ?? null })).catch(() => null);
         if (yfund) {
           fundamentalsSource = 'yahoo';
@@ -315,6 +328,7 @@ export async function loadQuantData(ticker: string, opts: LoadQuantOptions = {})
         yahooShareCagr: sharesCagrValue,
         yahooFcfPerShareCagr: fcfPsCagrValue,
         yahooFcfPerShareCagrReason: fcfPsCagrReason,
+        fcfTrackRecord,
         revenueGrowthOverride: fhRev.value,
         revenueGrowthOverrideReason: fhRev.reason,
         sharesGrowthReason: sharesCagrReason,
@@ -357,6 +371,7 @@ export async function loadQuantData(ticker: string, opts: LoadQuantOptions = {})
       yahooDayChangePct = resolved.dayChangePct ?? null;
       const rc = await resolveReportingCurrency(ticker, resolved.symbol, resolved.currency, secProfile?.currency ?? null).catch(() => null);
       if (log && rc && rc.source !== 'sec') console.log(`[quant ${ticker}] devise de reporting ${rc.currency} (${rc.source}) pour une cotation en ${resolved.currency}`);
+      await beforeYahooFundamentals?.(resolved.symbol).catch(() => {});
       const yfund = await timed('yahoo fundamentals', getYahooFundamentals(ticker, resolved.symbol, resolved.price, resolved.currency, resolved.longName ?? null, { reportingCurrency: rc?.currency ?? null })).catch(() => null);
       if (yfund) {
         fundamentalsSource = 'yahoo';

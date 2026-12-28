@@ -13,6 +13,7 @@ import { prisma } from '../db/client.js';
 import { loadQuantData } from '../services/quantSnapshot.js';
 import { getServableSnapshot, getCachedSnapshot, getCachedSnapshotsBatch } from '../services/quantCache.js';
 import { buildQuantitativeCriteria, buildValuation } from '../services/derivedMetrics.js';
+import { publishableFcfGrowth } from '../services/fcfTrackRecord.js';
 import { getTop } from '../services/screener.js';
 import { refreshOpportunitiesLive } from '../services/opportunitiesLive.js';
 import { getResilienceStars } from '../services/resilienceStars.js';
@@ -179,7 +180,7 @@ function toTrend(quant: LoadedQuant, ticker: string) {
     company: quant.company,
     note: 'Pourcentages annualisés sauf mention. shareCountCagr5y positif = dilution, négatif = rachats.',
     revenueCagr5yPct: pct(m.revenueCagr),
-    fcfPerShareCagr5yPct: pct(m.fcfPerShareCagr),
+    fcfPerShareCagr5yPct: pct(publishableFcfGrowth(m)),
     fcfPerShareGrowth2yPct: pct(m.fcfPerShareGrowth2Y),
     shareCountCagr5yPct: pct(m.shareCagr),
     netMarginPct: pct(m.netMargin),

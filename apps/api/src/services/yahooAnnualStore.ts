@@ -12,7 +12,7 @@
  * Pas d'ajustement splits (l'annuel Yahoo est déjà en base courante).
  */
 import type { TimeseriesPoint } from '@lubin/shared';
-import { readSeries, isFresh, appendMergePersist, appendOnlyMerge, type ExpiryCadence } from './fundamentalsStore.js';
+import { readSeries, isFresh, appendMergePersist, appendOnlyMerge, type ExpiryCadence, type StoredSeries } from './fundamentalsStore.js';
 import { getYahooQuarterlyBatch } from './yahoo.js';
 import { getEdgarAnnualNative, EDGAR_ANNUAL_TYPES } from './secEdgar.js';
 import { getStockanalysisQuarterlyBatch, getStockanalysisAnnualBatch, deriveMissingQ4, q4GapCandidates, SA_FLOW_METRICS, type StockanalysisBatch } from './stockanalysisFundamentals.js';
@@ -24,6 +24,39 @@ const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Lubin-Investment/0.1
 const TIMESERIES_BASE = 'https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries';
 const ANNUAL_CADENCE: ExpiryCadence = { cadenceDays: 400, floorDays: 30 };
 
+/**
+ * Types dont la clé INTERNE (celle du store, partagée avec EDGAR) n'est pas le nom du champ Yahoo.
+ *
+ * `annualCashAndShortTermInvestments` n'existe pas chez Yahoo : 0 titre sur 300 tirés au hasard le
+ * 28/12/2026. Le code retombait donc sur la trésorerie seule, sans les placements court terme, et
+ * surestimait la dette nette (Samsung Heavy : 772,6 Md₩ retenus pour 1 147,7 réels). La clé interne
+ * ne change pas : c'est aussi celle qu'EDGAR remplit pour les ADR.
+ */
+const YAHOO_FIELD: Readonly<Record<string, string>> = {
+  annualCashAndShortTermInvestments: 'annualCashCashEquivalentsAndShortTermInvestments',
+};
+
+/** Source d'une ligne vide. Distincte pour les types ci-dessus : leurs anciens « yahoo-empty »
+ *  viennent du mauvais nom de champ, pas d'une absence de donnée (cf. isUsable). */
+const emptySource = (type: string): string => (YAHOO_FIELD[type] ? 'yahoo-empty-2' : 'yahoo-empty');
+
+/** Ligne fraîche ET fiable. Un vide hérité du mauvais nom de champ est redemandé une fois. */
+function isUsable(type: string, stored: StoredSeries | null, nowMs: number): boolean {
+  return isFresh(stored, nowMs) && !(YAHOO_FIELD[type] && stored?.source === 'yahoo-empty');
+}
+
+/**
+ * Trésorerie + placements court terme, complétée exercice par exercice par la trésorerie seule
+ * quand l'agrégat manque. La fusion se fait par DATE : prendre une série ou l'autre en bloc ferait
+ * lire un agrégat ancien à la place du dernier bilan.
+ */
+export function annualCashSeries(batch: Map<string, TimeseriesPoint[]> | null): TimeseriesPoint[] {
+  return appendOnlyMerge(
+    batch?.get('annualCashAndShortTermInvestments') ?? [],
+    batch?.get('annualCashAndCashEquivalents') ?? [],
+  );
+}
+
 interface YahooRow { asOfDate?: string; reportedValue?: { raw?: number } }
 interface YahooResult { meta?: { type?: string[] }; [k: string]: unknown }
 
@@ -33,7 +66,7 @@ async function fetchYahooAnnualBatch(symbol: string, types: string[]): Promise<M
   const period1 = period2 - 7 * 365 * 24 * 3600; // 7 ans → 5 exercices pleins + buffer
   const url = `${TIMESERIES_BASE}/${encodeURIComponent(symbol)}`
     + `?symbol=${encodeURIComponent(symbol)}`
-    + `&type=${encodeURIComponent(types.join(','))}`
+    + `&type=${encodeURIComponent(types.map(t => YAHOO_FIELD[t] ?? t).join(','))}`
     + `&period1=${period1}&period2=${period2}`;
   const res = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'application/json' } });
   if (!res.ok) throw new Error(`Yahoo annual HTTP ${res.status}`);
@@ -42,8 +75,9 @@ async function fetchYahooAnnualBatch(symbol: string, types: string[]): Promise<M
 
   const out = new Map<string, TimeseriesPoint[]>();
   for (const type of types) {
-    const result = data.timeseries?.result?.find(r => r.meta?.type?.includes(type));
-    const rows = (result?.[type] as YahooRow[] | undefined) ?? [];
+    const field = YAHOO_FIELD[type] ?? type;
+    const result = data.timeseries?.result?.find(r => r.meta?.type?.includes(field));
+    const rows = (result?.[field] as YahooRow[] | undefined) ?? [];
     const pts = rows
       .map(r => (r.asOfDate && typeof r.reportedValue?.raw === 'number' ? { date: r.asOfDate, value: r.reportedValue.raw } : null))
       .filter((x): x is TimeseriesPoint => x !== null)
@@ -70,7 +104,7 @@ export async function getYahooAnnualBatchCached(
   for (const type of types) {
     const s = await readSeries(ticker, type);
     stored.set(type, s);
-    if (!isFresh(s, nowMs)) allFresh = false;
+    if (!isUsable(type, s, nowMs)) allFresh = false;
   }
   if (allFresh) {
     const out = new Map<string, TimeseriesPoint[]>();
@@ -112,7 +146,7 @@ export async function getYahooAnnualBatchCached(
     const deepPts = calibrateAdsIfShares(ticker, type, built0, deep?.get(type));
     // Yahoo PRIME sur collision de date (±20j) : le dernier exercice reste celui de la carte.
     if (deepPts?.length) built = appendOnlyMerge(built, deepPts);
-    const source = built.length === 0 ? 'yahoo-empty' : (deepPts?.length ? 'yahoo+edgar-annual' : 'yahoo');
+    const source = built.length === 0 ? emptySource(type) : (deepPts?.length ? 'yahoo+edgar-annual' : 'yahoo');
     const eff = await appendMergePersist(ticker, type, stored.get(type) ?? null, built, source, nowMs,
       { freq: 'annual', cadence: ANNUAL_CADENCE, persistEmpty: true });
     out.set(type, eff);
